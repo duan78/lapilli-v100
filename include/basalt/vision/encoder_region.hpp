@@ -35,6 +35,7 @@ public:
     int tokens() const { return tokens_; }
 
 private:
+    void return_loan();   ///< give the lender its room back, once, if it is out
     CudaEncoder* enc_ = nullptr;
     RegionLender lender_;
     void* region_ = nullptr;

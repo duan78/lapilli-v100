@@ -241,6 +241,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
             : sess->encode_image(bytes.data(), bytes.size(), blocks[i].rows, blocks[i].n_rows, blocks[i].grid);
         if (!er.ok()) {
             basalt::log::error("basalt generate", "%s: %s", images[i].c_str(), er.message.c_str());
+            if (!images.empty()) sess->images_done();   // leave no staged picture behind on the error path
             return 1;
         }
         basalt::log::info("basalt generate", "image %s -> %d rows in %.0f ms", images[i].c_str(), blocks[i].n_rows,

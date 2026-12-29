@@ -122,4 +122,7 @@ if(BUILD_TESTING)
   add_executable(pool_encoder_parity ${VISION_ROOT}/tests/vision/pool_encoder_parity.cpp)
   target_link_libraries(pool_encoder_parity PRIVATE vision_cuda)
   target_include_directories(pool_encoder_parity PRIVATE ${VISION_ROOT}/src/vision)
+  # the loan a region takes from its lender: a refusing room lends nothing
+  add_executable(vision_encoder_region_test ${VISION_ROOT}/tests/vision/encoder_region_test.cpp)
+  target_link_libraries(vision_encoder_region_test PRIVATE vision_cuda)
 endif()

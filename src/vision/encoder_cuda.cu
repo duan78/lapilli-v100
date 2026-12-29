@@ -164,6 +164,7 @@ struct CudaEncoder::Impl {
     ~Impl() {
         const basalt::core::OnDevice od(device);
         if (stream) (void) cudaStreamSynchronize(stream);
+        if (copy_stream) (void) cudaStreamSynchronize(copy_stream);   // before freeing own / the pinned image it may still read
         if (own) {
             cudaFree(own);
             own = nullptr;
@@ -633,6 +634,7 @@ struct CudaEncoder::Impl {
     void detach() {
         const basalt::core::OnDevice od(device);
         if (stream) cudaStreamSynchronize(stream);
+        if (copy_stream) cudaStreamSynchronize(copy_stream);   // a caller frees the arena behind this, as it does for stream
         arena = nullptr;
         arena_size = 0;
         nmax = 0;
@@ -836,6 +838,7 @@ struct CudaEncoder::Impl {
         }
         const basalt::core::OnDevice od(device);
         StreamSyncOnFail guard{stream};
+        StreamSyncOnFail copy_guard{copy_stream};   // the layer copies stay in flight on the second stream
         auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
             if (!tap) return true;
             CK(cudaStreamSynchronize(stream));
@@ -893,6 +896,7 @@ struct CudaEncoder::Impl {
         CK(cudaStreamSynchronize(stream));
         CK(cudaGetLastError());
         guard.ok = true;
+        copy_guard.ok = true;
         if (tap) tap("out", out.data(), out.size());
         return true;
     }
