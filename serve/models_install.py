@@ -34,6 +34,7 @@ from glob import escape
 from pathlib import Path
 
 from serve import models_catalog as C
+from serve.engine import lifeline
 from serve.images_install import Cancelled, Installer, InstallError, _gb, _place
 
 MARGIN = 8 << 30               # room kept free on the disk beyond the peak
@@ -526,8 +527,10 @@ class PackInstaller(Installer):
                     self.proc.kill()
                     raise
             else:
-                self.proc = subprocess.Popen(cmd, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=f,
-                                             stderr=subprocess.STDOUT, start_new_session=True)
+                # lifeline.popen: PR_SET_PDEATHSIG on Linux (the converter dies with the server, as the engine does),
+                # its own process group instead of start_new_session (the two cannot be used together)
+                self.proc = lifeline.popen(cmd, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=f,
+                                           stderr=subprocess.STDOUT)
                 try:                                       # low priority, before it starts its workers (they inherit it)
                     os.setpriority(os.PRIO_PROCESS, self.proc.pid, 10)
                 except (OSError, AttributeError):

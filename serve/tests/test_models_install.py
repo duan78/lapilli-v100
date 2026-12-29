@@ -703,6 +703,29 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.folder_obj.installer.kept(), [])
         self.assertFalse((self.folder / ".install").exists())
 
+    def test_the_converter_goes_through_the_lifeline_on_linux(self):
+        """(Lapilli) on Linux the converter starts through lifeline.popen (PR_SET_PDEATHSIG: it dies with the server,
+        as the engine does), with lifeline's own process group and no start_new_session; the Windows job object is
+        untouched by this. A FAIL.json source ends the build before any real work (no numpy needed)."""
+        if os.name == "nt":
+            self.skipTest("the Windows job object is kept as it is")
+        self.catalog["built"]["build"]["sources"][0] = {**self.catalog["built"]["build"]["sources"][0], "name": "FAIL.json"}
+        seen = []
+        real = M.lifeline.popen
+        def recording(args, **kw):
+            seen.append((list(args), kw))
+            return real(args, **kw)
+        with mock.patch.object(M.lifeline, "popen", recording):
+            self.folder_obj.install("built", True)
+            j = self.wait()
+        self.assertEqual(j["state"], "failed")
+        self.assertIn("exit code 3", j["error"])      # the converter ran, through the wrapper
+        self.assertEqual(len(seen), 1)
+        argv, kw = seen[0]
+        self.assertEqual(argv[:2], [sys.executable, "-B"])
+        self.assertTrue(argv[2].endswith("convert.py"), argv)
+        self.assertNotIn("start_new_session", kw)
+
     def test_another_pack_than_the_measured_one(self):
         self.catalog["built"]["pack"] = {**self.catalog["built"]["pack"], "sha256": "0" * 64}
         self.folder_obj.install("built", True)

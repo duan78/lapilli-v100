@@ -407,6 +407,25 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.there("t.gguf")).hexdigest(), self.files["t.gguf"]["sha256"])
         self.assertFalse((self.models / ".install" / "t_bf16.safetensors").exists(), "the source is removed")
 
+    def test_sd_cli_goes_through_the_lifeline(self):
+        """(Lapilli) sd-cli ends with the server, as the engine does: _convert starts it through lifeline.popen (the
+        death signal on Linux, the kill-on-close job on Windows), not a bare subprocess.Popen."""
+        seen = []
+        real = I.lifeline.popen
+        def recording(args, **kw):
+            seen.append((list(args), kw))
+            return real(args, **kw)
+        ins = self.installer()
+        with mock.patch.object(I.lifeline, "popen", recording):
+            ins.start("conv", "Conv", ins.plan("conv", {}, [], True), True)
+            v = self.wait(ins)
+        self.assertEqual(v["state"], "done", v)
+        self.assertEqual(len(seen), 1)
+        argv, kw = seen[0]
+        self.assertEqual(argv[:4], [str(self.cli), "-M", "convert", "--diffusion-model"])
+        self.assertEqual(argv[argv.index("--type") + 1], "q8_0")
+        self.assertNotIn("start_new_session", kw)
+
     def test_conversion_giving_other_bytes_is_refused(self):
         self.files["t.gguf"]["sha256"] = "1" * 64
         ins = self.installer()

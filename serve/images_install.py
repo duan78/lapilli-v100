@@ -23,6 +23,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from serve.engine import lifeline
 from serve.images_catalog import FFMPEG, FILES, HF, LICENSES, MODEL_FILES, SOURCES
 from serve.util.disk import to_disk
 
@@ -342,8 +343,8 @@ class Installer:
         self._set(state="converting", file=name, speed=None, left_s=None)
         log = self.parts / "convert.log"
         with open(log, "ab") as f:
-            self.proc = subprocess.Popen([self.sd_cli, "-M", "convert", "--diffusion-model", str(src), "-o", str(out),
-                                          "--type", e["type"]], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+            self.proc = lifeline.popen([self.sd_cli, "-M", "convert", "--diffusion-model", str(src), "-o", str(out),
+                                        "--type", e["type"]], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
         if self.cap:
             self.cap(self.proc)
         code = self.proc.wait()
