@@ -1097,6 +1097,47 @@ class InstallTest(unittest.TestCase):
         r = rows()["ready"]
         self.assertEqual((r["state"], r["removable"], r["remove_why"]), ("absent", False, None))
 
+    def test_removing_a_logged_model_stops_its_log_follow(self):
+        """(Lapilli) a model built with --log starts a tail_file thread on its engine's log; removing the pack
+        signals its stop, so the thread ends instead of polling a file that goes away with the pack."""
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.router import Router
+        from serve.server import remove_from_router
+        from serve.service import Service
+        from serve.util.logbuf import LogBuffer, tail_file
+        from serve.util.text import ByteTokenizer
+        tok = ByteTokenizer()
+        tpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        svcs = [Service(MockEngine(tok, ["Hello."], max_context=4096), tok, tpl, model_name=n) for n in ("main", "ready")]
+        router = Router(svcs)
+        log = self.tmp / "ready.log"
+        log.write_text("", encoding="utf-8")
+        buf, stop = LogBuffer(), threading.Event()
+        svcs[1].log_tail_stop = stop
+        follow = threading.Thread(target=tail_file, args=(buf, str(log), "eng", 0.02),
+                                  kwargs={"stop": stop}, daemon=True)
+        follow.start()
+        with open(log, "a", encoding="utf-8") as f:
+            f.write("ready\n")
+        end = time.time() + 5
+        while time.time() < end and not buf.since(0)[0]:
+            time.sleep(0.02)
+        self.assertEqual([x["msg"] for x in buf.since(0)[0]], ["ready"])
+        self.folder.mkdir(parents=True)
+        pack = self.folder / "Ready.basalt"
+        pack.write_bytes(blob(700_000, 1))
+        self.folder_obj.served["ready"] = "ready"
+        self.folder_obj.on_removed = lambda model: remove_from_router(router, self.folder_obj, model, {})
+        self.assertEqual(self.folder_obj.remove("ready")["removed"], "ready")
+        self.assertTrue(stop.is_set())
+        follow.join(timeout=2)
+        self.assertFalse(follow.is_alive())
+        with open(log, "a", encoding="utf-8") as f:
+            f.write("after removal\n")
+        time.sleep(0.2)
+        self.assertEqual([x["msg"] for x in buf.since(0)[0]], ["ready"])
+
     def test_served_and_configured(self):
         self.folder.mkdir(parents=True)
         (self.folder / "Ready.basalt").write_bytes(b"x" * self.catalog["ready"]["pack"]["size"])

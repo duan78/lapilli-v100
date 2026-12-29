@@ -616,17 +616,20 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
-        if cfg.get("log"):                              # follow the engine's log file
+        log_tail_stop = threading.Event() if cfg.get("log") else None
+        if log_tail_stop is not None:                   # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)
             threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
                              kwargs={"on_line": echo_engine_line,
-                                     "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
+                                     "skip": lambda line: load_progress(line) is not None,
+                                     "stop": log_tail_stop}, daemon=True).start()
         else:
             ProcessEngine.stderr_sink = lambda line: logs.add("eng", line)
         if isinstance(vision, EngineVision):
             vision.attach(engine)
     else:
+        log_tail_stop = None                            # a mock engine has no log file to follow
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.max_running or 0), None, dict(a.sampling_launch)
         has_grammar = True
@@ -644,6 +647,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
+    svc.log_tail_stop = log_tail_stop                   # the tail_file follow's stop, signalled by remove_from_router
     try:                                                # (Lapilli) its LoRA adapters, placed at each start (Service._lora_place)
         svc.lora = start_adapters(a, cfg.get("page_settings"))
     except LoraError as e:
@@ -770,6 +774,9 @@ def remove_from_router(router: Router, folder, model: str, totals_owner: dict) -
         }.get(why, why) + ".")
     if s.totals_path and totals_owner.get(s.totals_path) == s.model:
         del totals_owner[s.totals_path]
+    stop = getattr(s, "log_tail_stop", None)
+    if stop is not None:
+        stop.set()                                      # its log file goes with the pack: end its follow
     for close in filter(None, [getattr(s.engine, "close", None), s.vision.close if s.vision else None]):
         close()
     print(tagged("models", f"{s.model} removed from the list"), flush=True)

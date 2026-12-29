@@ -238,6 +238,26 @@ class Tail(unittest.TestCase):
             self.assertEqual(seen, [("basalt serve: warning: hot", len(b"before\r\nbasalt serve: warning: hot\r\n"))])
             self.assertEqual(b.since(0)[0][0]["msg"], "basalt serve: warning: hot")
 
+    def test_stop_ends_the_follow(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "stopped.log"
+            log.write_text("", encoding="utf-8")
+            b = LogBuffer()
+            stop = threading.Event()
+            t = threading.Thread(target=tail_file, args=(b, str(log), "eng", 0.05),
+                                 kwargs={"stop": stop}, daemon=True)
+            t.start()
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("before the stop\n")
+            self.wait_for(b, 1)
+            stop.set()
+            t.join(timeout=2)
+            self.assertFalse(t.is_alive())
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("after the stop\n")
+            time.sleep(0.2)
+            self.assertEqual([x["msg"] for x in b.since(0)[0]], ["before the stop"])
+
     def test_skip_omits_matching_lines_from_buffer(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "skip.log"
