@@ -154,6 +154,7 @@ cudaError_t register_ram(void* base, size_t bytes, unsigned flags, const uint8_t
         return cudaSuccess;
     }
     (void) cudaHostUnregister(base);
+    (void) cudaGetLastError();   // read here: an error left set would be reported by the next unrelated call that checks
     return mapped == cudaSuccess ? cudaErrorInvalidValue : mapped;
 }
 
@@ -259,6 +260,7 @@ void unpin_ram(void* base, const RamPin& p) {
     } else if (p.registered_bytes > 0) {
         (void) cudaHostUnregister(base);
     }
+    (void) cudaGetLastError();   // read here: an error left set would be reported by the next unrelated call that checks
 }
 
 bool hold_ram(void* base, uint64_t bytes, std::string& note) {

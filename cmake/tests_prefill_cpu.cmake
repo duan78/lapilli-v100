@@ -441,6 +441,10 @@ if(BUILD_TESTING)
   add_executable(pool_native_test tests/kernels/cpu/pool_native_test.cpp)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_native_test COMMAND pool_native_test)
+  # split_multi_batch's task count fits the 16-bit fields, clamped after the fused_stq_ block re-cuts the parts (CPU only)
+  add_executable(pool_clamp_test tests/kernels/cpu/pool_clamp_test.cpp)
+  target_link_libraries(pool_clamp_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME pool_clamp_test COMMAND pool_clamp_test)
   # the AVX1 i-quant rows (for AVX-only CPUs): the rows against a double reference, token-count independence, row
   # ranges of any length, and the AVX1 Q8_K quantizer byte for byte against ggml's
   add_executable(iq_avx1_test tests/kernels/cpu/iq_avx1_test.cpp)

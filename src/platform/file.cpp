@@ -396,7 +396,11 @@ std::string temp_dir() {
 }
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
-    return (int64_t) ::pread(fd, dst, n, (off_t) off);
+    // The EINTR seam: a signal interrupting the read is restarted here, so no caller sees raw errno for it.
+    ssize_t r;
+    do r = ::pread(fd, dst, n, (off_t) off);
+    while (r < 0 && errno == EINTR);
+    return (int64_t) r;
 }
 
 bool file_size(const std::string& path, uint64_t& out) {
@@ -567,13 +571,7 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {
     uint8_t* p = (uint8_t*) dst;
     while (n > 0) {
         const int64_t got = pread(fd, p, (size_t) (n < (1ull << 30) ? n : (1ull << 30)), off);
-        if (got <= 0) {
-#if !defined(_WIN32)
-            // A signal can interrupt a read before it has transferred anything; that one is restarted.
-            if (got < 0 && errno == EINTR) continue;
-#endif
-            return false;
-        }
+        if (got <= 0) return false;   // pread restarts an interrupted read itself; a -1 here is a real error
         p += got;
         off += (uint64_t) got;
         n -= (uint64_t) got;

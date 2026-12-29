@@ -653,11 +653,6 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         // Keep down-proj at 128-row Hadamard block granularity (<=40 blocks) so E-core stragglers never hold 256-512 rows.
         fused_d_parts_ = d_blks;
     }
-    if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
-        const int cap = (std::max)(2, 0xffff / nb);
-        fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, cap / 2));
-        fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, cap - fused_gu_parts_));
-    }
     if (any_exl3) {
         if ((int) exl3_buf_.size() < nb) {
             const size_t prev = exl3_buf_.size();
@@ -697,6 +692,13 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
                 fb.rows_left[b].store(2 * kExl3Had, std::memory_order_relaxed);
             for (int b = 0; b < (int) f.n_embd / kExl3Had; ++b) fb.out_left[b].store(kExl3Had, std::memory_order_relaxed);
         }
+    }
+    // The task counts pack into 16-bit fields: clamp last, once the fused_stq_ block above has settled the parts
+    // (it doubles the gate/up parts and re-cuts the down rows).
+    if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
+        const int cap = (std::max)(2, 0xffff / nb);
+        fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, cap / 2));
+        fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, cap - fused_gu_parts_));
     }
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }

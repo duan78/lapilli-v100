@@ -221,6 +221,7 @@ public:
     static int tune_pick(int low, int high, double low_time, double high_time);
 
 private:
+    friend struct PoolClampTestAccess;   // tests/kernels/cpu/pool_clamp_test.cpp: split_multi_batch's 16-bit task bound
     void worker(int id);
     void drain(int id, uint32_t epoch);
     void run_phase(int mode, int n_tasks);

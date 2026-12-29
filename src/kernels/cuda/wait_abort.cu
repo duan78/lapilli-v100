@@ -55,7 +55,7 @@ bool wait_abort_try_init() {
         void* p = nullptr;
         const cudaError_t pe = cudaHostAlloc(&p, 64, cudaHostAllocMapped | cudaHostAllocPortable);
         if (pe == cudaSuccess) {
-            *(volatile unsigned long long*) p = 0;
+            std::atomic_ref<unsigned long long>(*(unsigned long long*) p).store(0, std::memory_order_relaxed);
             void* d = nullptr;
             const cudaError_t de = cudaHostGetDevicePointer(&d, p, 0);
             if (de == cudaSuccess) {
@@ -81,7 +81,7 @@ bool wait_abort_try_init() {
         basalt::log::error("basalt", "wait abort word: mapped allocation failed on device %d: %s", dev, cudaGetErrorString(e));
         return false;
     }
-    *(volatile unsigned long long*) p = 0;
+    std::atomic_ref<unsigned long long>(*(unsigned long long*) p).store(0, std::memory_order_relaxed);
     void* d = nullptr;
     if (const cudaError_t e = cudaHostGetDevicePointer(&d, p, 0); e != cudaSuccess) {
         (void) cudaGetLastError();
@@ -111,7 +111,7 @@ unsigned long long wait_abort_code() {
     for (int d = 0; d < kAbortDevs; ++d) {
         unsigned long long* const h = g_abort_host[d].load(std::memory_order_acquire);
         if (h == nullptr) continue;
-        const unsigned long long v = *(volatile unsigned long long*) h;
+        const unsigned long long v = std::atomic_ref<unsigned long long>(*h).load(std::memory_order_acquire);
         if (v != 0ull) return v;
     }
     return 0ull;
@@ -130,15 +130,17 @@ std::string wait_abort_text(unsigned long long code) {
 void wait_abort_release() {
     const unsigned long long code = (1ull << 63) | ((unsigned long long) kWaitHostRelease << 56);
     for (int d = 0; d < kAbortDevs; ++d) {
-        volatile unsigned long long* const w = g_abort_host[d].load(std::memory_order_acquire);
-        if (w != nullptr && *w == 0) *w = code;   // a wait's own code stays
+        unsigned long long* const w = g_abort_host[d].load(std::memory_order_acquire);
+        if (w == nullptr) continue;
+        auto word = std::atomic_ref<unsigned long long>(*w);
+        if (word.load(std::memory_order_acquire) == 0) word.store(code, std::memory_order_release);   // a wait's own code stays
     }
 }
 
 void wait_abort_clear() {
     for (int d = 0; d < kAbortDevs; ++d) {
-        volatile unsigned long long* const w = g_abort_host[d].load(std::memory_order_acquire);
-        if (w != nullptr) *w = 0;
+        unsigned long long* const w = g_abort_host[d].load(std::memory_order_acquire);
+        if (w != nullptr) std::atomic_ref<unsigned long long>(*w).store(0, std::memory_order_release);
     }
 }
 

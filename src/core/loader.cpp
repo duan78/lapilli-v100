@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -564,7 +563,6 @@ const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint
         uint64_t got = 0;
         while (got < need) {
             const int64_t r = platform::pread(f.direct, buf + got, (size_t) (a1 - a0 - got), a0 + got);
-            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) break;
             got += (uint64_t) r;
         }
@@ -583,7 +581,6 @@ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, st
     if (f.direct >= 0) {
         while (done < n) {
             const int64_t r = platform::pread(f.direct, dst + done, (size_t) (n - done), pos + done);
-            if (r < 0 && errno == EINTR) continue;
             if (r <= 0 || ((uint64_t) r % kAlign != 0 && done + (uint64_t) r < n)) break;
             done += (uint64_t) r;
         }
