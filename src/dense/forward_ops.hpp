@@ -383,20 +383,19 @@ static inline bool fp16_products(Model& m, std::initializer_list<const Linear*> 
 
 // y [T][rows] = W . x from chunk_act's activations: on MMQ, or for F8 and NVFP4 planes on the FP8 / FP4 tensor cores with
 // the tensor scale applied
-static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
+static inline bool gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s, std::string& err) {
     const void* xq = m.cs.xq;
     if (l.type == kTypeF8) {
         prefill::fp8::gemm((const uint8_t*) l.w, l.rows, l.cols, l.scale, xq, T, y, l.rows, prefill::fp8::Epilogue::Store, s);
-        return;
+        return true;
     }
     if (l.type == kTypeNvfp4Planes) {
         prefill::fp4_dense::product(l.w, l.scale, l.rows, l.cols, m.cs.a4, m.cs.gs, T, y, l.rows, false, s);
-        return;
+        return true;
     }
     if (m.f16_act && (l.type == kTypeNvfp4 || l.type == kTypeQ8_0)) {   // the activations chunk_act left in the FP16 image
         const Hgemm::Product p{l.w, l.rows, y};
-        m.hg->products(&p, 1, l.cols, T, s, l.type);
-        return;
+        return m.hg->products(&p, 1, l.cols, T, s, l.type, err);
     }
     prefill::mmq::Product p;
     p.w = l.w;
@@ -413,19 +412,20 @@ static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t
     p.dst = y;
     p.ld_dst = l.rows;
     m.mmq_chunk->run(p, s);
+    return true;
 }
 
 // (Lapilli) a prompt chunk product whose scale no later step applies (qkv, z, q, k, v): an NVFP4 matrix's on MMQ, here
 // (F8, NVFP4 planes and Q8_0 have none to apply: post_scale)
-static inline void gemm_scaled(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
+static inline bool gemm_scaled(Model& m, const Linear& l, float* y, int T, cudaStream_t s, std::string& err) {
     const float* sc = post_scale(l);
     if (sc != nullptr && m.f16_act && (l.type == kTypeNvfp4 || l.type == kTypeQ8_0)) {   // the product's own scale
         const Hgemm::Product p{l.w, l.rows, y, sc};
-        m.hg->products(&p, 1, l.cols, T, s, l.type);
-        return;
+        return m.hg->products(&p, 1, l.cols, T, s, l.type, err);
     }
-    gemm(m, l, y, T, s);
+    if (!gemm(m, l, y, T, s, err)) return false;
     if (sc) kernels::scale_values(y, sc, (int64_t) T * l.rows, s);
+    return true;
 }
 // the GDN gates of a prompt chunk: gdn_gating_proj's cluster of blocks where the card has them, else (Lapilli, V100) the two
 // launches it fuses, bf16_rows_dot into cs.ab then gdn_gates: the same expressions, the product's sums in another order
@@ -445,7 +445,7 @@ static inline void gating(Model& m, const float* x, const Layer& L, int T, cudaS
 // a prompt chunk's FP32 rows x readied for the products of `ls` (one type, one width): E4M3 (a scale per row), FP16 rows or
 // MMQ's blocks in cs.xq (fp16_products); for NVFP4 planes W4A4, E2M1 with a UE4M3 scale per 16 values against a per-row FP32
 // scale, in cs.a4 and cs.gs
-static inline void chunk_act(Model& m, const float* x, const Linear* const* ls, int n, int T, cudaStream_t s) {
+static inline bool chunk_act(Model& m, const float* x, const Linear* const* ls, int n, int T, cudaStream_t s, std::string& err) {
     ChunkScratch& b = m.cs;
     const int type = ls[0]->type;
     const int64_t cols = ls[0]->cols;
@@ -455,14 +455,16 @@ static inline void chunk_act(Model& m, const float* x, const Linear* const* ls, 
     } else if (type == kTypeNvfp4Planes) {
         prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
     } else if (fp16_products(m, ls, n, T)) {
-        m.hg->act(x, T, cols, s);
+        if (!m.hg->act(x, T, cols, s, err)) return false;
         m.f16_act = true;
     } else {
         prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);
     }
+    return true;
 }
-static inline void chunk_act(Model& m, const float* x, std::initializer_list<const Linear*> ls, int T, cudaStream_t s) {
-    chunk_act(m, x, ls.begin(), (int) ls.size(), T, s);
+static inline bool chunk_act(Model& m, const float* x, std::initializer_list<const Linear*> ls, int T, cudaStream_t s,
+                             std::string& err) {
+    return chunk_act(m, x, ls.begin(), (int) ls.size(), T, s, err);
 }
 
 struct Read {
@@ -472,7 +474,7 @@ struct Read {
 };
 // the products y[i] = W_i . x of k matrices of one type from chunk_act's activations, on the FP16 route in as few launches as
 // may be; `scaled`: by the matrices' scales (gemm_scaled)
-static inline void gemms(Model& m, const Read* r, int k, int T, cudaStream_t s, bool scaled) {
+static inline bool gemms(Model& m, const Read* r, int k, int T, cudaStream_t s, bool scaled, std::string& err) {
     constexpr int kMost = 4;
     const Linear& f = *r[0].l;
     if (m.f16_act && (f.type == kTypeNvfp4 || f.type == kTypeQ8_0) && k <= kMost) {
@@ -480,26 +482,30 @@ static inline void gemms(Model& m, const Read* r, int k, int T, cudaStream_t s, 
         int n = 0;
         for (int i = 0; i < k; ++i)
             if (!r[i].skip) p[n++] = {r[i].l->w, r[i].l->rows, r[i].y, scaled ? post_scale(*r[i].l) : nullptr};
-        m.hg->products(p, n, f.cols, T, s, f.type);
-        return;
+        return m.hg->products(p, n, f.cols, T, s, f.type, err);
     }
     for (int i = 0; i < k; ++i) {
         if (r[i].skip) continue;
-        if (scaled) gemm_scaled(m, *r[i].l, r[i].y, T, s);
-        else gemm(m, *r[i].l, r[i].y, T, s);
+        if (scaled) {
+            if (!gemm_scaled(m, *r[i].l, r[i].y, T, s, err)) return false;
+        } else if (!gemm(m, *r[i].l, r[i].y, T, s, err)) return false;
     }
+    return true;
 }
 // the products of matrices that read the same rows x, in order, the activations readied for each run of one type (`readied`:
 // for the first run they are)
-static inline void products(Model& m, const float* x, std::initializer_list<Read> rs, int T, cudaStream_t s, bool scaled, bool readied = false) {
+static inline bool products(Model& m, const float* x, std::initializer_list<Read> rs, int T, cudaStream_t s, bool scaled,
+                            bool readied, std::string& err) {
     const Read* r = rs.begin();
     const int n = (int) rs.size();
     for (int i = 0, k = 0; i < n; i += k) {
         const Linear* run[4];
         for (k = 0; i + k < n && k < 4 && r[i + k].l->type == r[i].l->type; ++k) run[k] = r[i + k].l;
-        if (i != 0 || !readied) chunk_act(m, x, run, k, T, s);
-        gemms(m, r + i, k, T, s, scaled);
+        if (i != 0 || !readied)
+            if (!chunk_act(m, x, run, k, T, s, err)) return false;
+        if (!gemms(m, r + i, k, T, s, scaled, err)) return false;
     }
+    return true;
 }
 static inline bool one_type(std::initializer_list<const Linear*> ls) {
     for (const Linear* l : ls)
@@ -508,9 +514,10 @@ static inline bool one_type(std::initializer_list<const Linear*> ls) {
 }
 // (Lapilli, V100) the normed residual rows readied for the products of `ls` in one kernel where they take the FP16 route (the
 // same bits as the norm then chunk_act), the rows kept in `keep` too (may be null); false: nothing done
-static inline bool norm_readied(Model& m, const float* norm, float* keep, std::initializer_list<const Linear*> ls, int T, cudaStream_t s) {
+static inline bool norm_readied(Model& m, const float* norm, float* keep, std::initializer_list<const Linear*> ls, int T,
+                                cudaStream_t s, std::string& err) {
     if (!one_type(ls) || !fp16_products(m, ls, T)) return false;
-    m.hg->norm_act(residual(m.cs), norm, m.g.eps, T, m.g.n_embd, keep, s);
+    if (!m.hg->norm_act(residual(m.cs), norm, m.g.eps, T, m.g.n_embd, keep, s, err)) return false;
     m.f16_act = true;
     return true;
 }
@@ -940,19 +947,20 @@ static inline void chunk_residual_f8(Model& m, const Linear& l, int T, cudaStrea
 }
 // x += W . a for a chunk's output projection on other matrix types (FP32 a): F8 and NVFP4 planes add into the BF16
 // residual in their epilogue (in fp32, rounded once), others through tmp
-static inline void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int T, cudaStream_t s) {
+static inline bool chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int T, cudaStream_t s, std::string& err) {
     ChunkScratch& b = m.cs;
-    chunk_act(m, a, {&l}, T, s);
+    if (!chunk_act(m, a, {&l}, T, s, err)) return false;
     if (l.type == kTypeF8) {
         chunk_residual_f8(m, l, T, s);
-        return;
+        return true;
     }
     if (l.type == kTypeNvfp4Planes) {
         prefill::fp4_dense::product_add_bf16(l.w, l.scale, l.rows, cols, b.a4, b.gs, T, residual(b), l.rows, s);
-        return;
+        return true;
     }
-    gemm(m, l, b.tmp, T, s);
+    if (!gemm(m, l, b.tmp, T, s, err)) return false;
     kernels::add_scaled(residual(b), b.tmp, post_scale(l), (int64_t) T * l.rows, s);
+    return true;
 }
 // x += W . a for an NVFP4 planes output projection of BF16 rows a whose producer gave each row's largest |value| (rowmax)
 static inline void chunk_residual_fp4(Model& m, const Linear& l, const uint16_t* a, const float* rowmax, int64_t cols, int T, cudaStream_t s) {
@@ -1011,8 +1019,8 @@ static inline kernels::KvInt8 prompt_cells(Model& m, const kernels::KvInt8& q8, 
 // `cells_only`: nothing reads the layer's rows (a chunk's last layer), so only its K and V cells are made: the same k
 // and v products and the same cache write, without the queries, the attention and the output projection.  `far`: a
 // streamed cache's far cells (the chunk's rows are written there and read from the stage; stage_prefetch has run).
-static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
-                kernels::KvInt8 q8 = {}, bool cells_only = false, kernels::KvFar far_kv = {}) {
+static inline bool chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
+                kernels::KvInt8 q8, bool cells_only, kernels::KvFar far_kv, std::string& err) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, AQ = g.n_head * g.head_dim;
@@ -1035,7 +1043,7 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
             }
             kernels::attn_qk_prepare_bf16(nullptr, bf(b.k), bf(b.v), nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr,
                                           pos, s, q8, kc, vc, far_kv);
-            return;
+            return true;
         }
         if (f8) {
             const prefill::fp8::Segment seg[3] = {f8_seg(L.q, b.qfull), f8_seg(L.k, b.k), f8_seg(L.v, b.v)};
@@ -1066,30 +1074,33 @@ static inline void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* 
         }
         if (f8) chunk_residual_f8(m, L.o, T, s);
         else chunk_residual_fp4(m, L.o, bf(b.ag), b.hmax, AQ, T, s);
-        return;
+        return true;
     }
     // (Lapilli) k and v take the full layer's route also when q is not made (cells_only): a run's route depends on the
     // matrices in it (Hgemm::faster), so q keeps its say without its product, and the cells are the same bits whether a
     // drafter reads the layer's rows or not
-    const bool readied = norm_readied(m, L.attn_norm, nullptr, {&L.q, &L.k, &L.v}, T, s);
-    if (!readied) kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    const bool readied = norm_readied(m, L.attn_norm, nullptr, {&L.q, &L.k, &L.v}, T, s, err);
+    if (!readied) {
+        if (!err.empty()) return false;   // a real failure, not the fallback route
+        kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    }
     if (cells_only) {
-        products(m, b.xn, {{&L.q, nullptr, true}, {&L.k, b.k}, {&L.v, b.v}}, T, s, true, readied);
+        if (!products(m, b.xn, {{&L.q, nullptr, true}, {&L.k, b.k}, {&L.v, b.v}}, T, s, true, readied, err)) return false;
         kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
                                  256, true, 0, nullptr, q8, far_kv);
-        return;
+        return true;
     }
-    products(m, b.xn, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s, true, readied);
+    if (!products(m, b.xn, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s, true, readied, err)) return false;
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, 256, true, 0, nullptr, q8, far_kv);
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
                              kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
-    chunk_residual(m, L.o, b.ag, AQ, T, s);
+    return chunk_residual(m, L.o, b.ag, AQ, T, s, err);
 }
 
-static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s) {
+static inline bool chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s, std::string& err) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, VD = g.value_width(), HV = g.gdn_v_heads;
@@ -1114,50 +1125,57 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
             kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
                                          (uint8_t*) b.xq, prefill::fp8::act_scales(b.xq, T, VD), nullptr, nullptr, HV);
             chunk_residual_f8(m, L.out, T, s);
-            return;
+            return true;
         }
         kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
                                      nullptr, nullptr, bf(b.yn), b.hmax, HV);
         chunk_residual_fp4(m, L.out, bf(b.yn), b.hmax, VD, T, s);
-        return;
+        return true;
     }
-    const bool readied = norm_readied(m, L.attn_norm, b.xn, {&L.qkv, &L.z}, T, s);   // the gates read the normed rows
-    if (!readied) kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
-    products(m, b.xn, {{&L.qkv, b.qkv}, {&L.z, b.z}}, T, s, true, readied);
+    const bool readied = norm_readied(m, L.attn_norm, b.xn, {&L.qkv, &L.z}, T, s, err);   // the gates read the normed rows
+    if (!readied) {
+        if (!err.empty()) return false;   // a real failure, not the fallback route
+        kernels::rms_norm_rows(residual(b), L.attn_norm, b.xn, T, H, g.eps, s);
+    }
+    if (!products(m, b.xn, {{&L.qkv, b.qkv}, {&L.z, b.z}}, T, s, true, readied, err)) return false;
     gating(m, b.xn, L, T, s);
     kernels::gdn_recurrence(state, hist, b.qkv, L.conv, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
-    chunk_residual(m, L.out, b.yn, VD, T, s);
+    return chunk_residual(m, L.out, b.yn, VD, T, s, err);
 }
 
 
 // (Lapilli, V100) the SwiGLU of the gate and up products (b.g, b.u) readied for down's in one kernel where it takes the FP16
 // route (the same bits as the SwiGLU then chunk_act); false: nothing done
-static inline bool swiglu_readied(Model& m, const Layer& L, int T, cudaStream_t s) {
+static inline bool swiglu_readied(Model& m, const Layer& L, int T, cudaStream_t s, std::string& err) {
     const Geometry& g = m.g;
     if (g.n_ff % 4 != 0 || !fp16_products(m, {&L.down}, T)) return false;
-    m.hg->swiglu_act(m.cs.g, m.cs.u, post_scale(L.gate), post_scale(L.up), T, g.n_ff, s);
+    if (!m.hg->swiglu_act(m.cs.g, m.cs.u, post_scale(L.gate), post_scale(L.up), T, g.n_ff, s, err)) return false;
     m.f16_act = true;
     return true;
 }
 
-static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
+static inline bool chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s, std::string& err) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd;
     if (g.moe_experts > 0) {   // the shared expert's product into tmp, then the routed experts and the gated sum
-        const bool readied = norm_readied(m, L.ffn_norm, b.xn, {&L.gate, &L.up}, T, s);
-        if (!readied) kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
-        products(m, b.xn, {{&L.gate, b.g}, {&L.up, b.u}}, T, s, false, readied);
-        if (!swiglu_readied(m, L, T, s)) {
+        const bool readied = norm_readied(m, L.ffn_norm, b.xn, {&L.gate, &L.up}, T, s, err);
+        if (!readied) {
+            if (!err.empty()) return false;   // a real failure, not the fallback route
+            kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
+        }
+        if (!products(m, b.xn, {{&L.gate, b.g}, {&L.up, b.u}}, T, s, false, readied, err)) return false;
+        if (!swiglu_readied(m, L, T, s, err)) {
+            if (!err.empty()) return false;   // a real failure, not the fallback route
             // an F8 or NVFP4-planes product applies its tensor scale itself (post_scale is null for those), as the decode
             // window's products do: applied again here it would square the scale and all but delete the shared expert
             kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
-            chunk_act(m, b.h, {&L.down}, T, s);
+            if (!chunk_act(m, b.h, {&L.down}, T, s, err)) return false;
         }
-        gemm(m, L.down, b.tmp, T, s);
+        if (!gemm(m, L.down, b.tmp, T, s, err)) return false;
         if (const float* ds = post_scale(L.down)) kernels::scale_values(b.tmp, ds, (int64_t) T * H, s);
         moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
-        return;
+        return true;
     }
     if (all_nvfp4({&L.gate, &L.up, &L.down})) {
         // NVFP4 planes: the norm in the quantizer, W4A4 on the TMA products, gate and up as one SwiGLU product, the residual
@@ -1168,7 +1186,7 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
                                    b.hmax);
         prefill::fp4_dense::quantize_amax(h16, b.hmax, T, g.n_ff, g.n_ff, b.a4, b.gs, s);
         prefill::fp4_dense::product_add_bf16(L.down.w, L.down.scale, L.down.rows, g.n_ff, b.a4, b.gs, T, residual(b), H, s);
-        return;
+        return true;
     }
     if (all_f8({&L.gate, &L.up, &L.down})) {
         // FP8: the norm in the quantizer, gate and up as one segmented product (scales applied), down added directly into residual
@@ -1178,18 +1196,22 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         kernels::swiglu_scaled(b.g, b.u, nullptr, nullptr, b.h, T, g.n_ff, g.n_ff, s);
         prefill::fp8::quantize(b.h, T, g.n_ff, g.n_ff, b.xq, s);
         chunk_residual_f8(m, L.down, T, s);
-        return;
+        return true;
     }
-    const bool readied = norm_readied(m, L.ffn_norm, nullptr, {&L.gate, &L.up}, T, s);
-    if (!readied) kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
-    products(m, b.xn, {{&L.gate, b.g}, {&L.up, b.u}}, T, s, false, readied);
-    if (swiglu_readied(m, L, T, s)) {
-        gemm(m, L.down, b.tmp, T, s);
+    const bool readied = norm_readied(m, L.ffn_norm, nullptr, {&L.gate, &L.up}, T, s, err);
+    if (!readied) {
+        if (!err.empty()) return false;   // a real failure, not the fallback route
+        kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
+    }
+    if (!products(m, b.xn, {{&L.gate, b.g}, {&L.up, b.u}}, T, s, false, readied, err)) return false;
+    if (swiglu_readied(m, L, T, s, err)) {
+        if (!gemm(m, L.down, b.tmp, T, s, err)) return false;
         kernels::add_scaled(residual(b), b.tmp, post_scale(L.down), (int64_t) T * H, s);
-        return;
+        return true;
     }
+    if (!err.empty()) return false;   // swiglu_readied failed, not the fallback route
     kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
-    chunk_residual(m, L.down, b.h, g.n_ff, T, s);
+    return chunk_residual(m, L.down, b.h, g.n_ff, T, s, err);
 }
 
 // The block drafter's rope: plain positions over the whole head.

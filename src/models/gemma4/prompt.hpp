@@ -52,7 +52,8 @@ public:
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight.
-    void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    bool chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
+               std::string& err);
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
     cudaStream_t beside_stream() const { return beside_; }
     /// (Lapilli) The adapters the next chunks and pictures run with: the reading session's mix (kernels/lora.hpp; who[0] of -1,
@@ -60,13 +61,13 @@ public:
     bool set_lora(const Gemma4Lora& lora, const basalt::kernels::lora::Mix& mix, std::string& err);
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
     /// tokens but the rows as they are and the window layers' attention both ways among them.
-    void picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st);
+    bool picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, std::string& err);
 
 private:
     // positions pos0.. (and the tokens, when given) to the card
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     // the layers over the chunk's rows in x_, the positions staged
-    void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    bool layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced, std::string& err);
     struct Carve;
     void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done

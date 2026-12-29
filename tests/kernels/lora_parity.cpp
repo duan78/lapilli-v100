@@ -295,8 +295,9 @@ std::vector<std::vector<float>> run(const World& w, const Device& D, Scratch& S,
         u.out[z].ldy = kN[z];
         u.out[z].n = kN[z];
     }
-    L::down(d, w.form, S.x, k, k, n, S.mix, S.h, hr, nullptr);   // no adapter in the window: both return at once
-    L::up(u, n, S.mix, S.h, hr, nullptr);
+    std::string lerr;
+    expect(L::down(d, w.form, S.x, k, k, n, S.mix, S.h, hr, nullptr, lerr), "lora down (empty window): " + lerr);
+    expect(L::up(u, n, S.mix, S.h, hr, nullptr, lerr), "lora up (empty window): " + lerr);
     cuda(cudaDeviceSynchronize(), "kernels");
     std::vector<std::vector<float>> out(kOutputs);
     for (int z = 0; z < kOutputs; ++z) {
@@ -620,14 +621,15 @@ void bench(const char* what, int k, L::X form, int rank, int outs, int n, int ro
     cudaEventCreate(&e1);
     const auto time_it = [&](int which) {
         const int reps = rows >= 512 ? 40 : 400;
+        std::string lerr;
         for (int i = 0; i < 20; ++i) {
-            if (which != 2) L::down(d, form, x, k, k, rows, dm, h, stack, s);
-            if (which != 1) L::up(u, rows, dm, h, stack, s);
+            if (which != 2) expect(L::down(d, form, x, k, k, rows, dm, h, stack, s, lerr), "lora down (bench): " + lerr);
+            if (which != 1) expect(L::up(u, rows, dm, h, stack, s, lerr), "lora up (bench): " + lerr);
         }
         cudaEventRecord(e0, s);
         for (int i = 0; i < reps; ++i) {
-            if (which != 2) L::down(d, form, x, k, k, rows, dm, h, stack, s);
-            if (which != 1) L::up(u, rows, dm, h, stack, s);
+            if (which != 2) expect(L::down(d, form, x, k, k, rows, dm, h, stack, s, lerr), "lora down (bench): " + lerr);
+            if (which != 1) expect(L::up(u, rows, dm, h, stack, s, lerr), "lora up (bench): " + lerr);
         }
         cudaEventRecord(e1, s);
         cuda(cudaEventSynchronize(e1), "bench");

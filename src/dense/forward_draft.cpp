@@ -168,10 +168,10 @@ bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok,
         text_positions(p3, n, c0, st.rope_delta);
         cudaMemcpyAsync(b.pos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     }
-    chunk_act(m, cat, {&d.fc}, n, s);
-    gemm(m, d.fc, b.tmp, n, s);
+    if (!chunk_act(m, cat, {&d.fc}, n, s, err)) return false;
+    if (!gemm(m, d.fc, b.tmp, n, s, err)) return false;
     kernels::to_bf16(b.tmp, residual(b), (int64_t) n * H, s);   // the chunk path's residual is BF16
-    chunk_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st), true);
+    if (!chunk_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st), true, {}, err)) return false;
     return cuda_ok("drafter history", err);
 }
 

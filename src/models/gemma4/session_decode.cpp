@@ -76,11 +76,11 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     return true;
 }
 
-bool Session::batch_forward(const model::BatchView& v, std::string&) {
+bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
-    body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, nullptr);
+    const bool ok = body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, nullptr, err);
     view_ = nullptr;
-    return true;
+    return ok;
 }
 
 void Session::batch_take(const model::BatchView& v, int i) {

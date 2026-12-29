@@ -217,8 +217,8 @@ uint8_t Gemma4Lora::mask(const L::Mix* mixes, int count) const {
     return m;
 }
 
-void Gemma4Lora::apply(int l, LoraGroup grp, uint8_t mask, L::X form, const void* x, int64_t ldx, int k, int rows, const LoraScratch& s,
-                       const LoraOut* outs, int nout, cudaStream_t st) const {
+bool Gemma4Lora::apply(int l, LoraGroup grp, uint8_t mask, L::X form, const void* x, int64_t ldx, int k, int rows, const LoraScratch& s,
+                       const LoraOut* outs, int nout, cudaStream_t st, std::string& err) const {
     L::Down d;
     L::Up u;
     for (int a = 0; a < L::kAdapters; ++a) {
@@ -236,7 +236,7 @@ void Gemma4Lora::apply(int l, LoraGroup grp, uint8_t mask, L::X form, const void
             u.out[o].unscale[i] = G.out[o].unscale;
         }
     }
-    if (d.n == 0) return;
+    if (d.n == 0) return true;
     u.n = d.n;
     u.nout = nout;
     for (int o = 0; o < nout; ++o) {
@@ -244,8 +244,8 @@ void Gemma4Lora::apply(int l, LoraGroup grp, uint8_t mask, L::X form, const void
         u.out[o].ldy = outs[o].ldy;
         u.out[o].n = outs[o].n;
     }
-    L::down(d, form, x, ldx, k, rows, s.mix, s.h, s.hr, st);
-    L::up(u, rows, s.mix, s.h, s.hr, st);
+    if (!L::down(d, form, x, ldx, k, rows, s.mix, s.h, s.hr, st, err)) return false;
+    return L::up(u, rows, s.mix, s.h, s.hr, st, err);
 }
 
 }  // namespace basalt::models::gemma4

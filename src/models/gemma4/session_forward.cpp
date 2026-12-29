@@ -66,12 +66,15 @@ bool Session::launch_window(const int32_t* tokens, int rows, int64_t pos0, int h
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second || graph_pause_.take()) {   // a shape's first window runs direct
-        body(rows, head, keys, logits_, tap_);
+        if (!body(rows, head, keys, logits_, tap_, err)) return false;
         return check(err);
     }
     core::CapturedGraph gr;
-    const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { body(rows, head, keys, logits_, tap_); },
+    bool body_ok = true;
+    const core::CaptureRun ran = core::capture_or_direct(gr, stream_,
+                                                         [&] { body_ok = body(rows, head, keys, logits_, tap_, err); },
                                                          [&](std::string& e) { return graph_short(keys, e); }, err);
+    if (!body_ok) return false;   // the recording (or the direct fallback) refused an adapter's launch
     if (ran == core::CaptureRun::Failed) return false;
     if (ran == core::CaptureRun::Captured) graphs_.emplace(key, std::move(gr));
     return check(err);
@@ -132,7 +135,7 @@ void Session::product(const Mat& m, float* y, int64_t ld_y, int rows) {
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn
 // (and `tap`, when set: the drafter's input), the head over the last `head` rows into `logits` ([head][V], softcapped).
-void Session::body(int rows, int head, int64_t full_keys, float* logits, float* tap) {
+bool Session::body(int rows, int head, int64_t full_keys, float* logits, float* tap, std::string& err) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int64_t F = m_.n_ff_pad();
@@ -160,7 +163,9 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         }
         if (lora_mask_) {   // (Lapilli) the rows' adapters on q, k and v (on a layer whose values are its keys, k's is both)
             const LoraOut o[3] = {{x.q, qd, (int) qd}, {x.k, kd, (int) kd}, {x.v, kd, (int) kd}};
-            m_.lora().apply(l, LoraGroup::Qkv, lora_mask_, bk::lora::X::BF16, x.act, E, E, rows, x.lora, o, s.one ? 2 : 3, stream_);
+            if (!m_.lora().apply(l, LoraGroup::Qkv, lora_mask_, bk::lora::X::BF16, x.act, E, E, rows, x.lora, o, s.one ? 2 : 3,
+                                 stream_, err))
+                return false;
         }
         Prep p;
         p.q = x.q, p.k = x.k, p.v = x.v, p.ldq = qd, p.ldk = kd, p.ldv = kd;
@@ -181,7 +186,9 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         product(w.o, x.tmp, E, rows);
         if (lora_mask_) {   // (Lapilli) the rows' adapters on the attention's output: B (A x) added to its rows, before the residual
             const LoraOut o{x.tmp, E, E};
-            m_.lora().apply(l, LoraGroup::O, lora_mask_, bk::lora::X::BF16, x.act, qd, (int) qd, rows, x.lora, &o, 1, stream_);
+            if (!m_.lora().apply(l, LoraGroup::O, lora_mask_, bk::lora::X::BF16, x.act, qd, (int) qd, rows, x.lora, &o, 1, stream_,
+                                 err))
+                return false;
         }
         // the parallel dense MLP and routed MoE branches read x.x independently and join before ffn_end
         add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
@@ -226,13 +233,17 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         }
         if (lora_mask_) {   // (Lapilli) on gate and up, before the GELU
             const LoraOut o[2] = {{x.g, F, g_.n_ff}, {x.u, F, g_.n_ff}};
-            m_.lora().apply(l, LoraGroup::GateUp, lora_mask_, bk::lora::X::BF16, x.act, E, E, rows, x.lora, o, 2, stream_);
+            if (!m_.lora().apply(l, LoraGroup::GateUp, lora_mask_, bk::lora::X::BF16, x.act, E, E, rows, x.lora, o, 2, stream_,
+                                 err))
+                return false;
         }
         gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
         product(w.down, x.mlp, E, rows);
         if (lora_mask_) {   // (Lapilli) on down, from the GELU's rows the product read
             const LoraOut o{x.mlp, E, E};
-            m_.lora().apply(l, LoraGroup::Down, lora_mask_, bk::lora::X::BF16, x.act, F, g_.n_ff, rows, x.lora, &o, 1, stream_);
+            if (!m_.lora().apply(l, LoraGroup::Down, lora_mask_, bk::lora::X::BF16, x.act, F, g_.n_ff, rows, x.lora, &o, 1, stream_,
+                                 err))
+                return false;
         }
         if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
         else if (g_.moe()) moe(stream_);
@@ -244,7 +255,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         ffn_end(fe, rows, E, stream_);
     }
     if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (head <= 0) return;
+    if (head <= 0) return true;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     {
         const Mat& hm = m_.head();
@@ -257,6 +268,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         wg::gemm(c, x.act, head, x.ws, stream_);
     }
     softcap(logits, (int64_t) head * g_.n_vocab, g_.softcap, stream_);
+    return true;
 }
 
 void Session::dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales) {

@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 
 namespace basalt::dense {
@@ -31,22 +32,25 @@ public:
     bool usable() const { return ok_; }
     bool tried() const { return tried_; }
 
-    /// x: T rows of `cols` FP32 values (ld = cols) into the FP16 activation image (saturated at +-65504).
-    void act(const float* x, int64_t T, int64_t cols, void* stream);
+    /// x: T rows of `cols` FP32 values (ld = cols) into the FP16 activation image (saturated at +-65504). False, with `err`
+    /// set, when the rows do not fit the image `ready` sized.
+    bool act(const float* x, int64_t T, int64_t cols, void* stream, std::string& err);
     /// The activation image from the BF16 residual rows x, normed by w (kernels::rms_norm_rows then act, in one kernel: the
-    /// same bits), `keep` (FP32 rows, may be null) the normed rows too.
-    void norm_act(const uint16_t* x, const float* w, float eps, int64_t T, int64_t cols, float* keep, void* stream);
+    /// same bits), `keep` (FP32 rows, may be null) the normed rows too. False, with `err` set, as `act`.
+    bool norm_act(const uint16_t* x, const float* w, float eps, int64_t T, int64_t cols, float* keep, void* stream,
+                  std::string& err);
     /// The activation image from a SwiGLU's products g and u [T][width] and their FP32 scales (swiglu_scaled then act, in one
-    /// kernel: the same bits).
-    void swiglu_act(const float* g, const float* u, const float* sg, const float* su, int64_t T, int64_t width, void* stream);
+    /// kernel: the same bits). False, with `err` set, as `act`.
+    bool swiglu_act(const float* g, const float* u, const float* sg, const float* su, int64_t T, int64_t width, void* stream,
+                    std::string& err);
 
     /// y [T][rows] (ld = ldy) = W . x for W an NVFP4 matrix (ggml type 40, rows x cols, row-major blocks) or (Lapilli) a
     /// Q8_0 one (ggml type 8: each value an int8 times its 32-value block's FP16 scale, that product rounded to FP16 once
     /// decoded, where MMQ keeps it exact but rounds the activations to 8 bits) and the activation image `act` left: the
     /// product without the matrix's tensor scale, as MMQ leaves it, or times it (`scale`, a device float: cuBLAS's alpha, the
     /// same bits as a product scaled after).
-    void product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type = 40,
-                 const float* scale = nullptr);
+    bool product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type,
+                 const float* scale, std::string& err);
     /// One of several products on the same activation image: y [T][rows] = W . x, times `scale` unless null (as `product`'s).
     struct Product {
         const void* w;
@@ -55,15 +59,17 @@ public:
         const float* scale = nullptr;
     };
     /// The products of n matrices of one type, `cols` wide, the rows of each y side by side: from the matrices' own blocks, up to
-    /// three of them a launch, or each by `product`, whichever takes less time by a count of a V100's.  The same bits.
-    void products(const Product* p, int n, int64_t cols, int64_t T, void* stream, int type);
+    /// three of them a launch, or each by `product`, whichever takes less time by a count of a V100's.  The same bits. False,
+    /// with `err` set, when a product's scale cannot be read or a `product` fails.
+    bool products(const Product* p, int n, int64_t cols, int64_t T, void* stream, int type, std::string& err);
     /// For the parity test: products' way whatever the count says.
     enum class Way { Count, Image, Blocks };
     void set_way(Way way) { way_ = way; }
 
-    /// product, false on a cuBLAS error instead of stopping the process (the parity test tries every algorithm)
-    bool try_product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type = 40,
-                     const float* scale = nullptr);
+    /// product, false with `err` set on a contract violation or a cuBLAS error instead of stopping the process (the parity
+    /// test tries every algorithm)
+    bool try_product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type,
+                     const float* scale, std::string& err);
 
     /// The cublasGemmAlgo_t of the products, the same at every shape: CUBLAS_GEMM_ALGO4_TENSOR_OP (104) unless
     /// BASALT_DENSE_HGEMM_ALGO=N picks CUBLAS_GEMM_ALGO<N>_TENSOR_OP (100 + N), or =99 cuBLAS's own pick at each shape
@@ -111,8 +117,8 @@ private:
     double image_ms(int type, int64_t rows, int64_t cols, int64_t T);   // a `product`'s time by the count, its decode included
     std::unordered_map<uint64_t, Slices> slices_;   // by weight and activation rows
     std::unordered_map<const float*, float> scales_;   // the matrices' scales read back, once each
-    float scale_of(const float* p);
-    void image(int64_t T, int64_t cols);   // T rows of cols values in the activation image: the room, then its shape
+    bool scale_of(const float* p, float& out, std::string& err);
+    bool image(int64_t T, int64_t cols, std::string& err);   // T rows of cols values in the activation image: the room, then its shape
 };
 
 }  // namespace basalt::dense

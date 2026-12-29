@@ -40,7 +40,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 ~End() { p.end(); }
             } end{sh_->prompt};
             try {
-                sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                if (!sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, err))
+                    return {model::Status::Error, "gemma4: " + err};
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("gemma4: the prompt: ") + e.what()};
             }
@@ -58,7 +59,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 return {model::Status::Error, "gemma4: " + err};
             }
             const int64_t keys = stage(r.tokens + t0, n, at, nullptr, lora_mask_ ? row_mix_.data() : nullptr);
-            body(n, 0, keys, logits_, tap_);
+            if (!body(n, 0, keys, logits_, tap_, err)) return {model::Status::Error, "gemma4: " + err};
             x_ = sh_.get();
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -110,12 +111,13 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         PromptPath& p;
         ~End() { p.end(); }
     } end{sh_->prompt};
+    std::string err;
     try {
-        sh_->prompt.picture(rows, n_rows, pos, caches_, stream_);
+        if (!sh_->prompt.picture(rows, n_rows, pos, caches_, stream_, err))
+            return {model::Status::Error, "gemma4: " + err};
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("gemma4: the picture: ") + e.what()};
     }
-    std::string err;
     if (!check(err)) return {model::Status::Error, "gemma4: " + err};
     hist_.insert(hist_.end(), (size_t) n_rows, g_.image_token);
     win_rows_ = 0;     // no drafter state and no logits for these rows

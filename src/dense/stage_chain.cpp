@@ -58,7 +58,7 @@ bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, cons
         chunk_start(*card, *ss, main ? tokens : nullptr, main ? rows : nullptr, T, pos3, bounds);
         if (residual) cudaMemcpyAsync(card->cs.x, residual, bytes, cudaMemcpyHostToDevice, ss->stream);
         if (main) {
-            chunk_layers(*card, *ss, T, pos, 0, card->le, bd);
+            if (!chunk_layers(*card, *ss, T, pos, 0, card->le, bd, false, err)) return false;
         } else {
             Stage* mine = stage_owning(root, card);
             int at = card->lb;
@@ -67,14 +67,14 @@ bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, cons
             if (mine != nullptr) {
                 for (int tl : mine->split_hand.taps) {
                     if (tl >= card->le) break;
-                    chunk_layers(*card, *ss, T, pos, at, tl + 1, nullptr, read_last);
+                    if (!chunk_layers(*card, *ss, T, pos, at, tl + 1, nullptr, read_last, err)) return false;
                     if (save_taps && q < (int) mine->tap_rows.size() && mine->tap_rows[(size_t) q] != nullptr)
                         cudaMemcpyAsync(mine->tap_rows[(size_t) q], card->cs.x, bytes, cudaMemcpyDeviceToHost, ss->stream);
                     ++q;
                     at = tl + 1;
                 }
             }
-            chunk_layers(*card, *ss, T, pos, at, card->le, nullptr, read_last);
+            if (!chunk_layers(*card, *ss, T, pos, at, card->le, nullptr, read_last, err)) return false;
         }
         Stage* down = card->split.get();
         if (down != nullptr && down->hand[0] != nullptr) {
@@ -95,6 +95,7 @@ bool chain_chunk(Model& root, SessionState& root_st, const int32_t* tokens, cons
 
 // The rows chain_chunk saved, projected on the main card in target-layer order, after the taps the main card already added.
 bool chain_apply_taps(Model& m, SessionState& st, int T) {
+    std::string err;
     if (!has_block(m.o.drafter)) return true;
     const core::OnDevice on(card_dev(st));
     const size_t bytes = (size_t) T * m.g.n_embd * 2;
@@ -107,7 +108,7 @@ bool chain_apply_taps(Model& m, SessionState& st, int T) {
             if (tl >= card->le) break;
             if (q >= (int) stage->tap_rows.size() || stage->tap_rows[(size_t) q] == nullptr) return false;
             cudaMemcpyAsync(m.cs.x, stage->tap_rows[(size_t) q], bytes, cudaMemcpyHostToDevice, st.stream);
-            chunk_tap(m, st, T, m.w.dflash, stage->split_hand.first_tap + (size_t) q);
+            if (!chunk_tap(m, st, T, m.w.dflash, stage->split_hand.first_tap + (size_t) q, err)) return false;
             ++q;
         }
         card = card->split_model;
@@ -218,7 +219,7 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
         {
             const core::OnDevice on(card_dev(st));
             chunk_start(m, st, tokens + (size_t) i * T, nullptr, t, p3, bc);
-            chunk_layers(m, st, t, p, 0, m.le, block ? &bd : nullptr);
+            if (!chunk_layers(m, st, t, p, 0, m.le, block ? &bd : nullptr, false, err)) return false;
             L.send(m, st, k, again, tail ? L.mtail[tail_pos.size()] : nullptr);
         }
         for (size_t c = 0; c < hops.size(); ++c) {
@@ -226,7 +227,9 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
             const bool holds_last = h.card->le >= g.n_layers;
             const bool read_last = holds_last && tap_last;
             const int tail_at = tail && h.stage->n_taps > 0 ? (int) tail_pos.size() : -1;
-            h.stage->read(*h.ss, i, k, again, p, p3, bc, h.card->lb, h.stage->split_hand.taps, tail_at, read_last, t);
+            if (!h.stage->read(*h.ss, i, k, again, p, p3, bc, h.card->lb, h.stage->split_hand.taps, tail_at, read_last, t, nullptr,
+                               err))
+                return false;
             if (c + 1 < hops.size()) {
                 const core::OnDevice on(card_dev(*h.ss));
                 hops[c + 1].stage->send(*h.card, *h.ss, k, again, nullptr);
@@ -257,11 +260,11 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
                     if (tl >= h.card->le) break;
                     cudaMemcpyAsync(m.cs.x, sg.tap_rows[j * (size_t) sg.n_taps + (size_t) q], (size_t) t * H * 2,
                                     cudaMemcpyHostToDevice, ms);
-                    chunk_tap(m, st, t, bd, sg.split_hand.first_tap + (size_t) q);
+                    if (!chunk_tap(m, st, t, bd, sg.split_hand.first_tap + (size_t) q, err)) return false;
                     ++q;
                 }
             }
-            block_ctx_chunk(m, st, m.cs.dacc, t, tail_pos[j]);
+            if (!block_ctx_chunk(m, st, m.cs.dacc, t, tail_pos[j], err)) return false;
         }
         const cudaError_t r = cudaStreamSynchronize(ms);
         if (e == cudaSuccess) e = r;
@@ -315,15 +318,17 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
     // the main card's layers, the residual across, the second card's layers; the rows of the drafter's target layers there (and
     // with an MTP drafter the last layer's) come back
     chunk_start(m, st, tokens, rows, T, L.pos3 + 4, bnd);
-    chunk_layers(m, st, T, pos, 0, L.lo, block ? &bd : nullptr);
+    if (!chunk_layers(m, st, T, pos, 0, L.lo, block ? &bd : nullptr, false, err)) return false;
     L.send(m, st, 0, false, nullptr);
     const bool taps = block && !h.taps.empty();
     const bool read_last = mtp || (taps && h.taps.back() == g.n_layers - 1);
-    L.read(*st.peer, 0, 0, false, pos, L.pos3 + 4, bnd, L.lo, h.taps, taps ? 0 : -1, read_last, T, mtp ? L.hand[1] : nullptr);
+    if (!L.read(*st.peer, 0, 0, false, pos, L.pos3 + 4, bnd, L.lo, h.taps, taps ? 0 : -1, read_last, T, mtp ? L.hand[1] : nullptr,
+                err))
+        return false;
     cudaStreamWaitEvent(ms, L.l_done[0], 0);
     for (size_t q = 0; taps && q < h.taps.size(); ++q) {   // their features after the main card's, in order
         cudaMemcpyAsync(m.cs.x, L.tap_rows[q], bytes, cudaMemcpyHostToDevice, ms);
-        chunk_tap(m, st, T, bd, h.first_tap + q);
+        if (!chunk_tap(m, st, T, bd, h.first_tap + q, err)) return false;
     }
     if (mtp) cudaMemcpyAsync(m.cs.x, L.hand[1], bytes, cudaMemcpyHostToDevice, ms);
     return chunk_finish(m, st, T, pos, err, L.pos3 + 4);
@@ -398,9 +403,10 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
         const int32_t* p3 = pos3 + (size_t) i * T * 3;
         // the main card's layers, its residual on to the second card, whose layers run beside the main card's next chunk
         chunk_start(m, st, tokens + (size_t) i * T, nullptr, t, p3, bc);
-        chunk_layers(m, st, t, p, 0, L.lo, block ? &bd : nullptr);
+        if (!chunk_layers(m, st, t, p, 0, L.lo, block ? &bd : nullptr, false, err)) return false;
         L.send(m, st, k, again, tail ? L.mtail[tail_pos.size()] : nullptr);
-        L.read(*st.peer, i, k, again, p, p3, bc, L.lo, h.taps, tail ? (int) tail_pos.size() : -1, read_last, t);
+        if (!L.read(*st.peer, i, k, again, p, p3, bc, L.lo, h.taps, tail ? (int) tail_pos.size() : -1, read_last, t, nullptr, err))
+            return false;
         if (tail) {
             tail_pos.push_back(p);
             tail_rows.push_back(t);
@@ -416,9 +422,9 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
             cudaMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) t * H * 4, cudaMemcpyDeviceToDevice, ms);
             for (size_t q = 0; q < h.taps.size(); ++q) {
                 cudaMemcpyAsync(m.cs.x, L.tap_rows[j * (size_t) L.n_taps + q], (size_t) t * H * 2, cudaMemcpyHostToDevice, ms);
-                chunk_tap(m, st, t, bd, h.first_tap + q);
+                if (!chunk_tap(m, st, t, bd, h.first_tap + q, err)) return false;
             }
-            block_ctx_chunk(m, st, m.cs.dacc, t, tail_pos[j]);
+            if (!block_ctx_chunk(m, st, m.cs.dacc, t, tail_pos[j], err)) return false;
         }
     }
     // what is queued runs out, so that no copy is left in flight (after a stop the session holds part of the prompt)

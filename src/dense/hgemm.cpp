@@ -66,29 +66,35 @@ bool Hgemm::ready(size_t x_elems, size_t w_elems) {
     return true;
 }
 
-void Hgemm::image(int64_t T, int64_t cols) {
+bool Hgemm::image(int64_t T, int64_t cols, std::string& err) {
     if ((size_t) (T * cols) > x_elems_) {
-        basalt::log::error("basalt dense", "prompt hgemm: %lld x %lld activations for an image of %zu", (long long) T,
-                           (long long) cols, x_elems_);
-        std::exit(1);
+        err = "prompt hgemm: " + std::to_string((long long) T) + " x " + std::to_string((long long) cols) +
+              " activations for an image of " + std::to_string(x_elems_);
+        return false;
     }
     x_rows_ = T;
     x_cols_ = cols;
+    return true;
 }
 
-void Hgemm::act(const float* x, int64_t T, int64_t cols, void* stream) {
-    image(T, cols);
+bool Hgemm::act(const float* x, int64_t T, int64_t cols, void* stream, std::string& err) {
+    if (!image(T, cols, err)) return false;
     kernels::f32_to_f16_sat(x, x_, T * cols, stream);
+    return true;
 }
 
-void Hgemm::norm_act(const uint16_t* x, const float* w, float eps, int64_t T, int64_t cols, float* keep, void* stream) {
-    image(T, cols);
+bool Hgemm::norm_act(const uint16_t* x, const float* w, float eps, int64_t T, int64_t cols, float* keep, void* stream,
+                     std::string& err) {
+    if (!image(T, cols, err)) return false;
     kernels::rms_norm_rows_f16(x, w, x_, keep, T, cols, eps, stream);
+    return true;
 }
 
-void Hgemm::swiglu_act(const float* g, const float* u, const float* sg, const float* su, int64_t T, int64_t width, void* stream) {
-    image(T, width);
+bool Hgemm::swiglu_act(const float* g, const float* u, const float* sg, const float* su, int64_t T, int64_t width, void* stream,
+                       std::string& err) {
+    if (!image(T, width, err)) return false;
     kernels::swiglu_scaled_f16(g, u, sg, su, x_, T * width, stream);
+    return true;
 }
 
 void Hgemm::ask_card() {
@@ -162,7 +168,7 @@ bool Hgemm::faster(int type, const int64_t* rows, int n, int64_t cols, int64_t T
     return here < kMargin * mmq;
 }
 
-void Hgemm::products(const Product* p, int n, int64_t cols, int64_t T, void* stream, int type) {
+bool Hgemm::products(const Product* p, int n, int64_t cols, int64_t T, void* stream, int type, std::string& err) {
     namespace v70 = prefill::v70;
     const v70::Blocks form = type == kTypeNvfp4 ? v70::Blocks::NVFP4 : v70::Blocks::Q8_0;
     for (int at = 0, k = 0; at < n; at += k) {
@@ -174,7 +180,9 @@ void Hgemm::products(const Product* p, int n, int64_t cols, int64_t T, void* str
             const Product& q = p[at + i];
             rows[i] = q.rows;
             tiled += q.rows;
-            m[i] = {q.w, q.y, q.rows, q.rows, q.scale ? scale_of(q.scale) : 1.0f};
+            float sc = 1.0f;
+            if (q.scale && !scale_of(q.scale, sc, err)) return false;
+            m[i] = {q.w, q.y, q.rows, q.rows, sc};
             image += image_ms(type, q.rows, cols, T);
         }
         bool blocks = way_ != Way::Image && T == x_rows_ && cols == x_cols_ && own_blocks(rows, k, cols);
@@ -190,42 +198,55 @@ void Hgemm::products(const Product* p, int n, int64_t cols, int64_t T, void* str
             v70::direct_product(tile, x_, m, k, T, cols, stream);
             continue;
         }
-        for (int i = 0; i < k; ++i) product(p[at + i].w, rows[i], cols, p[at + i].y, rows[i], T, stream, type, p[at + i].scale);
+        for (int i = 0; i < k; ++i)
+            if (!product(p[at + i].w, rows[i], cols, p[at + i].y, rows[i], T, stream, type, p[at + i].scale, err))
+                return false;
     }
+    return true;
 }
 
-float Hgemm::scale_of(const float* p) {
+bool Hgemm::scale_of(const float* p, float& out, std::string& err) {
     const auto it = scales_.find(p);
-    if (it != scales_.end()) return it->second;
+    if (it != scales_.end()) {
+        out = it->second;
+        return true;
+    }
     float v = 1.0f;
     if (cudaMemcpy(&v, p, sizeof v, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        basalt::log::error("basalt dense", "prompt hgemm: a scale could not be read: %s", cudaGetErrorString(cudaGetLastError()));
-        std::exit(1);
+        err = std::string("prompt hgemm: a scale could not be read: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
     }
     scales_.emplace(p, v);
-    return v;
+    out = v;
+    return true;
 }
 
-void Hgemm::product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type,
-                    const float* scale) {
-    if (!try_product(w, rows, cols, y, ldy, T, stream, type, scale)) std::exit(1);
+bool Hgemm::product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type,
+                    const float* scale, std::string& err) {
+    return try_product(w, rows, cols, y, ldy, T, stream, type, scale, err);
 }
 
 bool Hgemm::try_product(const void* w, int64_t rows, int64_t cols, float* y, int64_t ldy, int64_t T, void* stream, int type,
-                        const float* scale) {
+                        const float* scale, std::string& err) {
     if (T != x_rows_ || cols != x_cols_ || cols % 64 != 0 || (type != kTypeNvfp4 && type != kTypeQ8_0)) {
-        basalt::log::error("basalt dense", "prompt hgemm: a %lld x %lld product of type %d on %lld x %lld activations",
-                           (long long) rows, (long long) cols, type, (long long) x_rows_, (long long) x_cols_);
-        std::exit(1);
+        err = "prompt hgemm: a " + std::to_string((long long) rows) + " x " + std::to_string((long long) cols) + " product of type " +
+              std::to_string(type) + " on " + std::to_string((long long) x_rows_) + " x " + std::to_string((long long) x_cols_) +
+              " activations";
+        return false;
     }
     cublasHandle_t h = (cublasHandle_t) blas_;
-    if (cublasSetStream(h, (cudaStream_t) stream) != CUBLAS_STATUS_SUCCESS) return false;
+    if (cublasSetStream(h, (cudaStream_t) stream) != CUBLAS_STATUS_SUCCESS) {
+        err = "prompt hgemm: cublasSetStream failed";
+        return false;
+    }
     // the weight rows decoded a slice at a time
     const int64_t fit = std::max<int64_t>(1, (int64_t) (w_elems_ / (size_t) cols));
     const int64_t most = slice_rows_ < 0 ? slices(rows, T).rows : slice_rows_ > 0 ? slice_rows_ : rows;
     const int64_t slice = std::min<int64_t>(std::min<int64_t>(rows, most), fit);
     const size_t row_bytes = kernels::iq_row_bytes(type, cols);
-    const float alpha = scale ? scale_of(scale) : 1.0f, zero = 0.0f;
+    float alpha = 1.0f;
+    if (scale && !scale_of(scale, alpha, err)) return false;
+    const float zero = 0.0f;
     for (int64_t r0 = 0; r0 < rows; r0 += slice) {
         const int64_t n = std::min<int64_t>(slice, rows - r0);
         kernels::decode_f16(type, (const uint8_t*) w + (size_t) r0 * row_bytes, n * cols, w_, stream);
@@ -234,8 +255,9 @@ bool Hgemm::try_product(const void* w, int64_t rows, int64_t cols, float* y, int
                                                (int) cols, x_, CUDA_R_16F, (int) cols, &zero, y + r0, CUDA_R_32F, (int) ldy,
                                                CUBLAS_COMPUTE_32F, (cublasGemmAlgo_t) algo_);
         if (st != CUBLAS_STATUS_SUCCESS) {
-            basalt::log::error("basalt dense", "prompt hgemm: cublasGemmEx (algorithm %d, %lld x %lld x %lld) failed: status %d",
-                               algo_, (long long) n, (long long) T, (long long) cols, (int) st);
+            err = "prompt hgemm: cublasGemmEx (algorithm " + std::to_string(algo_) + ", " + std::to_string((long long) n) + " x " +
+                  std::to_string((long long) T) + " x " + std::to_string((long long) cols) + ") failed: status " +
+                  std::to_string((int) st);
             return false;
         }
     }

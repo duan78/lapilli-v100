@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace basalt::kernels::lora {
 
@@ -69,10 +70,12 @@ struct Up {
 
 /// h of the rows that use one of the list's adapters: h[(t * kMixed + m) * hr + j] for j < that adapter's rank. x rows are
 /// x + t * ldx (16-byte aligned, ldx a multiple of 16 bytes); k a positive multiple of 8; hr a multiple of 8. `stream`: a
-/// cudaStream_t.
-void down(const Down& d, X form, const void* x, int64_t ldx, int k, int rows, const Mix* mix, float* h, int hr, void* stream);
+/// cudaStream_t. False, with `err` set, on an argument outside the kernel's contract or a failed launch.
+bool down(const Down& d, X form, const void* x, int64_t ldx, int k, int rows, const Mix* mix, float* h, int hr, void* stream,
+          std::string& err);
 
-/// Every output of `u`, from `down`'s h (the same rows, mix and hr). The outputs do not overlap h or one another.
-void up(const Up& u, int rows, const Mix* mix, const float* h, int hr, void* stream);
+/// Every output of `u`, from `down`'s h (the same rows, mix and hr). The outputs do not overlap h or one another. False,
+/// with `err` set, as `down`.
+bool up(const Up& u, int rows, const Mix* mix, const float* h, int hr, void* stream, std::string& err);
 
 }  // namespace basalt::kernels::lora

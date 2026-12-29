@@ -229,7 +229,7 @@ private:
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows);
     void product(const Mat& m, float* y, int64_t ld_y, int rows);
-    void body(int rows, int head, int64_t full_keys, float* logits, float* tap);
+    bool body(int rows, int head, int64_t full_keys, float* logits, float* tap, std::string& err);
     void dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales = false);
     void draft_chain(int n);
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }

@@ -26,7 +26,8 @@ void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float*
     if (st.mtp_kc != nullptr) cudaMemcpyAsync(b.cat, b.tmp, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
 }
 
-void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last) {
+bool chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1, const BlockDrafter* taps, bool read_last,
+                  std::string& err) {
     const Geometry& g = m.g;
     const Weights& w = m.w;
     const cudaStream_t s = st.stream;
@@ -54,31 +55,35 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         const Layer& L = w.layers[(size_t) il];
         const bool unread = il == g.n_layers - 1 && !last_read;
         if (L.kind == Mixer::Gdn) {
-            chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
+            if (!chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s, err)) return false;
         } else {
             const int ai = m.attn_index[(size_t) il];
-            chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai]);
+            if (!chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread,
+                            st.far_kv[(size_t) ai], err))
+                return false;
             if (!unread) prefetch_from(il + 1);
         }
         if (unread) break;
-        chunk_ffn(m, L, T, s);
+        if (!chunk_ffn(m, L, T, s, err)) return false;
         if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
-            chunk_tap(m, st, T, *taps, next_target++);
+            if (!chunk_tap(m, st, T, *taps, next_target++, err)) return false;
     }
+    return true;
 }
 
-void chunk_tap(Model& m, SessionState& st, int T, const BlockDrafter& taps, size_t j) {
+bool chunk_tap(Model& m, SessionState& st, int T, const BlockDrafter& taps, size_t j, std::string& err) {
     ChunkScratch& b = m.cs;
     const cudaStream_t s = st.stream;
     const int H = m.g.n_embd;
     const Linear& fc = taps.fc[j];
     kernels::to_f32(residual(b), b.xn, (int64_t) T * H, s);   // the target layer's rows for the drafter's fc
-    chunk_act(m, b.xn, {&fc}, T, s);
-    gemm(m, fc, j == 0 ? b.dacc : b.tmp, T, s);
+    if (!chunk_act(m, b.xn, {&fc}, T, s, err)) return false;
+    if (!gemm(m, fc, j == 0 ? b.dacc : b.tmp, T, s, err)) return false;
     if (j > 0) kernels::add_scaled(b.dacc, b.tmp, nullptr, (int64_t) T * H, s);
+    return true;
 }
 
-void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64_t pos) {
+bool block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64_t pos, std::string& err) {
     const BlockDrafter& bd = m.w.dflash;
     ChunkScratch& b = m.cs;
     const cudaStream_t s = st.stream;
@@ -86,7 +91,7 @@ void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64
     kernels::rms_norm_rows(dacc, bd.hidden_norm, b.xn, n, H, bd.eps, s);
     std::vector<const Linear*> cells;   // every layer's K and V read the same rows
     for (const BlockDrafter::Layer& D : bd.layers) cells.insert(cells.end(), {&D.k, &D.v});
-    chunk_act(m, b.xn, cells.data(), (int) cells.size(), n, s);
+    if (!chunk_act(m, b.xn, cells.data(), (int) cells.size(), n, s, err)) return false;
     std::vector<int32_t> p3;
     text_positions(p3, n, pos, 0);
     cudaMemcpyAsync(b.pos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s);
@@ -94,6 +99,8 @@ void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64
         Model& m;
         const BlockDrafter& bd;
         cudaStream_t s;
+        std::string* err = nullptr;   // context_layers takes no error channel: gemms reports through here
+        bool ok = true;
         spec::dflash2::LayerVecs layer(int l) const {
             const BlockDrafter::Layer& D = bd.layers[(size_t) l];
             return {D.attn_norm, D.ffn_norm, D.q_norm, D.k_norm, D.base_a, D.base_f};
@@ -102,11 +109,12 @@ void block_ctx_chunk(Model& m, SessionState& st, const float* dacc, int n, int64
         void kv(int l, const void*, float* k, float* v, int rows) {
             const BlockDrafter::Layer& D = bd.layers[(size_t) l];
             const Read r[2] = {{&D.k, k}, {&D.v, v}};
-            gemms(m, r, 2, rows, s, false);
+            if (!gemms(m, r, 2, rows, s, false, *err)) ok = false;
         }
-    } ops{m, bd, s};
+    } ops{m, bd, s, &err};
     spec::dflash2::context_layers(ops, (int) bd.layers.size(), block_shape(m, bd), nullptr, b.k, b.v, b.pos, n, st.dk.data(),
                                   st.dv.data(), pos, st.dctx_cap, s);
+    return ops.ok;
 }
 
 bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& err, const int32_t* pos3) {
@@ -115,7 +123,7 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
     ChunkScratch& b = m.cs;
     const cudaStream_t s = st.stream;
     const int H = g.n_embd;
-    if (has_block(m.o.drafter)) block_ctx_chunk(m, st, b.dacc, T, pos);   // the chunk's rows become its context
+    if (has_block(m.o.drafter) && !block_ctx_chunk(m, st, b.dacc, T, pos, err)) return false;   // the chunk's rows become its context
     if (!cuda_ok("dense chunk", err)) return false;
     if (st.mtp_kc == nullptr) return true;
     // the drafter's pairs (main's normed row at cell c, the input row at c + 1): the waiting tail first
@@ -159,7 +167,7 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
     chunk_start(m, st, tokens, rows, T, pos3);
     const BlockDrafter* taps = has_block(m.o.drafter) ? &m.w.dflash : nullptr;
     if (!paced) {
-        chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps);
+        if (!chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps, false, err)) return false;
     } else {
         constexpr int kSlice = 2;   // layers a slice launches
         for (int l0 = 0, i = 0; l0 < m.g.n_layers; l0 += kSlice, ++i) {
@@ -167,7 +175,7 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
             // the slice's share of the step budget: its rows times its part of the layers
             const int64_t cost = ((int64_t) T * std::min(kSlice, m.g.n_layers - l0) + m.g.n_layers - 1) / m.g.n_layers;
             model::beside_take(cost);
-            chunk_layers(m, st, T, pos, l0, std::min(m.g.n_layers, l0 + kSlice), taps);
+            if (!chunk_layers(m, st, T, pos, l0, std::min(m.g.n_layers, l0 + kSlice), taps, false, err)) return false;
             cudaEventRecord(m.pace[i % 2], st.stream);
         }
     }

@@ -12,6 +12,7 @@
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -796,10 +797,12 @@ void Gemma4Model::refill() {
     parked_ = false;
     std::string err;
     if (prompt_ && !prompt_->unpark(err)) {
-        // no prompt may run without them: the card is out of memory it just had
+        // no prompt may run without them: the card is out of memory it just had, and no caller of refill() (a lend or a
+        // give_back) can take the error back. The stop is assumed: the engine ends through end_engine, which gives the
+        // recorder its last look and releases the GPU's waits before exiting, instead of a fault report.
         basalt::log::error("basalt gemma4", "the prompt path's buffers lent to the image encoder cannot come back to the card: %s",
                            err.c_str());
-        std::abort();
+        basalt::core::end_engine(1);
     }
 }
 

@@ -34,6 +34,13 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
+void hg_ok(bool ok, const std::string& err, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "%s: %s\n", what, err.c_str());
+        std::exit(1);
+    }
+}
+
 constexpr int64_t kFull = 4096;
 
 struct Shape {
@@ -84,8 +91,9 @@ int64_t group_parity(basalt::dense::Hgemm& hg, const Group& g, std::mt19937& rng
     ck(cudaMemcpy(ds, hs, sizeof hs, cudaMemcpyHostToDevice), "copy s");
     std::vector<Hgemm::Product> p;
     std::vector<std::vector<float>> full;
+    std::string herr;
     hg.forget_scales();
-    hg.act(dx, kFull, g.k, st);
+    hg_ok(hg.act(dx, kFull, g.k, st, herr), herr, "hg.act");
     for (size_t i = 0; i < g.n.size(); ++i) {
         const std::vector<uint8_t> hw = blocks_of(g.n[i], g.k, g.type, rng);
         void* w = nullptr;
@@ -94,7 +102,7 @@ int64_t group_parity(basalt::dense::Hgemm& hg, const Group& g, std::mt19937& rng
         ck(cudaMemcpy(w, hw.data(), hw.size(), cudaMemcpyHostToDevice), "copy w");
         ck(cudaMalloc((void**) &y, (size_t) (kFull * g.n[i]) * 4), "cudaMalloc y");
         p.push_back({w, g.n[i], y, i % 2 == 0 ? ds + i % 4 : nullptr});   // one in two without its scale, as gate and up
-        hg.product(w, g.n[i], g.k, y, g.n[i], kFull, st, g.type, p[i].scale);
+        hg_ok(hg.product(w, g.n[i], g.k, y, g.n[i], kFull, st, g.type, p[i].scale, herr), herr, "hg.product");
         full.emplace_back((size_t) (kFull * g.n[i]));
         ck(cudaStreamSynchronize(st), "sync");
         ck(cudaMemcpy(full[i].data(), y, full[i].size() * 4, cudaMemcpyDeviceToHost), "copy y");
@@ -107,8 +115,8 @@ int64_t group_parity(basalt::dense::Hgemm& hg, const Group& g, std::mt19937& rng
         // fewer beside it (a chunk's last layer without q) must keep its bits
         for (const int64_t T : {1, 2, 17, 18, 24, 31, 37, 42, 48, 49, 64, 100, 128, 129, 300, 512, 700, 1000, 1500}) {
             const int64_t at = (int64_t) (rng() % (uint32_t) (kFull - T));
-            hg.act(dx + (size_t) (at * g.k), T, g.k, st);
-            hg.products(p.data(), (int) p.size(), g.k, T, st, g.type);
+            hg_ok(hg.act(dx + (size_t) (at * g.k), T, g.k, st, herr), herr, "hg.act");
+            hg_ok(hg.products(p.data(), (int) p.size(), g.k, T, st, g.type, herr), herr, "hg.products");
             ck(cudaStreamSynchronize(st), "sync");
             for (size_t i = 0; i < p.size(); ++i) {
                 part.resize((size_t) (T * g.n[i]));
@@ -198,20 +206,21 @@ int main() {
         ck(cudaEventCreate(&e0), "event");
         ck(cudaEventCreate(&e1), "event");
         std::vector<float> full((size_t) (kFull * sh.n)), part((size_t) (kFull * sh.n));
+        std::string herr;
         const int64_t cases[][2] = {{1, 0}, {7, 0}, {64, 0}, {300, 0}, {1000, 0}, {17, 2000}, {300, 3796}, {1, 4095}, {2048, 2048}};
         // cuBLAS's own pick (99) and each fixed tensor-op algorithm (100 + N): the engine's default is the first
         for (int algo = 99; algo <= 115; ++algo) {
             if (algo_only >= 0 ? algo != algo_only : !sweep && algo != 99 && algo != engine_algo) continue;
             hg.set_algo(algo);
-            hg.act(dx, kFull, sh.k, st);
-            if (!hg.try_product(dw, sh.n, sh.k, dy, sh.n, kFull, st, sh.type)) {
+            hg_ok(hg.act(dx, kFull, sh.k, st, herr), herr, "hg.act");
+            if (!hg.try_product(dw, sh.n, sh.k, dy, sh.n, kFull, st, sh.type, nullptr, herr)) {
                 cudaGetLastError();
                 std::printf("%-26s algo %3d: not supported\n", sh.name, algo);
                 continue;
             }
             ck(cudaEventRecord(e0, st), "record");
-            hg.act(dx, kFull, sh.k, st);
-            hg.try_product(dw, sh.n, sh.k, dy, sh.n, kFull, st, sh.type);
+            hg_ok(hg.act(dx, kFull, sh.k, st, herr), herr, "hg.act");
+            hg_ok(hg.try_product(dw, sh.n, sh.k, dy, sh.n, kFull, st, sh.type, nullptr, herr), herr, "hg.try_product");
             ck(cudaEventRecord(e1, st), "record");
             ck(cudaEventSynchronize(e1), "sync");
             float ms = 0;
@@ -221,8 +230,8 @@ int main() {
             std::string first_diff;
             for (const auto& c : cases) {
                 const int64_t M = c[0], at = c[1];
-                hg.act(dx + (size_t) (at * sh.k), M, sh.k, st);
-                if (!hg.try_product(dw, sh.n, sh.k, dys, sh.n, M, st, sh.type)) {
+                hg_ok(hg.act(dx + (size_t) (at * sh.k), M, sh.k, st, herr), herr, "hg.act");
+                if (!hg.try_product(dw, sh.n, sh.k, dys, sh.n, M, st, sh.type, nullptr, herr)) {
                     cudaGetLastError();
                     ++total;
                     if (first_diff.empty()) first_diff = "a chunk of " + std::to_string(M) + " rows failed";
@@ -259,8 +268,8 @@ int main() {
             namespace v70 = basalt::prefill::v70;
             const v70::Blocks form = sh.type == 40 ? v70::Blocks::NVFP4 : v70::Blocks::Q8_0;
             hg.set_algo(engine_algo);
-            hg.act(dx, kFull, sh.k, st);
-            hg.product(dw, sh.n, sh.k, dy, sh.n, kFull, st, sh.type);
+            hg_ok(hg.act(dx, kFull, sh.k, st, herr), herr, "hg.act");
+            hg_ok(hg.product(dw, sh.n, sh.k, dy, sh.n, kFull, st, sh.type, nullptr, herr), herr, "hg.product");
             ck(cudaStreamSynchronize(st), "sync");
             ck(cudaMemcpy(full.data(), dy, full.size() * 4, cudaMemcpyDeviceToHost), "copy y");
             uint16_t* x16 = nullptr;
@@ -291,9 +300,9 @@ int main() {
         // one scaled after.  BASALT_PARITY_SLICES=1 times the slice sizes; unset, the engine's alone is checked
         {
             hg.set_algo(engine_algo);
-            hg.act(dx, kFull, sh.k, st);
+            hg_ok(hg.act(dx, kFull, sh.k, st, herr), herr, "hg.act");
             hg.set_slice_rows(0);
-            hg.product(dw, sh.n, sh.k, dy, sh.n, kFull, st, sh.type);
+            hg_ok(hg.product(dw, sh.n, sh.k, dy, sh.n, kFull, st, sh.type, nullptr, herr), herr, "hg.product");
             ck(cudaStreamSynchronize(st), "sync");
             ck(cudaMemcpy(full.data(), dy, full.size() * 4, cudaMemcpyDeviceToHost), "copy y");
             std::vector<int64_t> slices{-1};
@@ -302,7 +311,8 @@ int main() {
             for (const int64_t sl : slices) {
                 hg.set_slice_rows(sl);
                 ck(cudaEventRecord(e0, st), "record");
-                for (int rep = 0; rep < 3; ++rep) hg.product(dw, sh.n, sh.k, dys, sh.n, kFull, st, sh.type);
+                for (int rep = 0; rep < 3; ++rep)
+                    hg_ok(hg.product(dw, sh.n, sh.k, dys, sh.n, kFull, st, sh.type, nullptr, herr), herr, "hg.product");
                 ck(cudaEventRecord(e1, st), "record");
                 ck(cudaEventSynchronize(e1), "sync");
                 float ms = 0;
@@ -357,7 +367,12 @@ int main() {
                     std::printf("%-26s %4lld rows, ms for slices of (the engine's %lld):", sh.name, (long long) M, (long long) hg.slices(sh.n, M).rows);
                     for (const int64_t sl : {-1, 0, 2560, 5120}) {
                         hg.set_slice_rows(sl);
-                        std::printf("  %lld: %.2f", (long long) sl, ms_of([&] { hg.act(dx, M, sh.k, st); hg.product(dw, sh.n, sh.k, dys, sh.n, M, st, sh.type); }));
+                        std::printf("  %lld: %.2f", (long long) sl,
+                                    ms_of([&] {
+                                        hg_ok(hg.act(dx, M, sh.k, st, herr), herr, "hg.act");
+                                        hg_ok(hg.product(dw, sh.n, sh.k, dys, sh.n, M, st, sh.type, nullptr, herr), herr,
+                                              "hg.product");
+                                    }));
                     }
                     std::printf("  MMQ: %.2f  (the engine's route: %s)\n",
                                 ms_of([&] { mmq::quantize(dx, nullptr, xq, sh.type, sh.k, sh.k, M, st); ctx.run(p, st); }),
@@ -368,13 +383,13 @@ int main() {
                 cudaFree(iota);
             }
             hg.set_slice_rows(-1);
-            hg.act(dx, kFull, sh.k, st);
+            hg_ok(hg.act(dx, kFull, sh.k, st, herr), herr, "hg.act");
             float *ds = nullptr;
             ck(cudaMalloc((void**) &ds, 4), "cudaMalloc s");
             for (const float sc : {0.0123456f, 3.7f}) {
                 ck(cudaMemcpy(ds, &sc, 4, cudaMemcpyHostToDevice), "copy s");
                 hg.forget_scales();
-                hg.product(dw, sh.n, sh.k, dys, sh.n, kFull, st, sh.type, ds);
+                hg_ok(hg.product(dw, sh.n, sh.k, dys, sh.n, kFull, st, sh.type, ds, herr), herr, "hg.product");
                 ck(cudaStreamSynchronize(st), "sync");
                 ck(cudaMemcpy(part.data(), dys, part.size() * 4, cudaMemcpyDeviceToHost), "copy ys");
                 int64_t other = 0;

@@ -229,8 +229,10 @@ int main() {
                     outs[(size_t) o] = {b.dev, b.ldy, (int) b.n};
                 }
                 const size_t xoff = (size_t) row0 * (size_t) ldx * (form == L::X::F32 ? 4 : 2);
-                lora.apply(l, gc.grp, lora.mask(mixes.data() + row0, nrows), form, static_cast<const uint8_t*>(x) + xoff, ldx, (int) k, nrows, sc,
-                           outs.data(), nout, st);
+                std::string lerr;
+                check(lora.apply(l, gc.grp, lora.mask(mixes.data() + row0, nrows), form, static_cast<const uint8_t*>(x) + xoff, ldx,
+                                 (int) k, nrows, sc, outs.data(), nout, st, lerr),
+                      "lora.apply: " + lerr);
                 cudaStreamSynchronize(st);
                 for (int o = 0; o < nout; ++o) {
                     OutBuf& b = ob[(size_t) o];

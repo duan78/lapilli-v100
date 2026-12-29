@@ -175,7 +175,7 @@ bool warm_prompt_split(Model& m, std::string& err) {
     cudaMemsetAsync(L.lin[0], 0, T * H * 2, ls);
     cudaMemcpyAsync(lm.cs.x, L.lin[0], T * H * 2, cudaMemcpyDeviceToDevice, ls);
     chunk_start(lm, L.st, nullptr, nullptr, kChunk, L.pos3 + 4, L.pos3);
-    chunk_layers(lm, L.st, kChunk, 0, L.lo, g.n_layers, nullptr);
+    if (!chunk_layers(lm, L.st, kChunk, 0, L.lo, g.n_layers, nullptr, false, err)) return false;
     cudaMemsetAsync(L.st.gdn + (size_t) gi0 * L.st.gdn_floats, 0, (size_t) (g.gdn_layers() - gi0) * L.st.gdn_floats * 4, ls);
     if (cudaStreamSynchronize(ls) != cudaSuccess) {
         err = "CUDA" + std::to_string(L.dev) + ": warming the prompt layers failed: " + cudaGetErrorString(cudaGetLastError());
@@ -275,10 +275,12 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
         const int32_t* p3 = pos3 + (size_t) i * T * 3;
         // main card: the chunk's first layers, its residual out to page-locked memory beside the next chunk
         chunk_start(m, st, tokens + (size_t) i * T, nullptr, T, p3, bnd);
-        chunk_layers(m, st, T, p, 0, l0, mtaps);
+        if (!chunk_layers(m, st, T, p, 0, l0, mtaps, false, err)) return false;
         L.send(m, st, k, again, tail ? L.mtail[tail_pos.size()] : nullptr);
         // the stage reads its last layers beside the main card's next chunk
-        L.read(L.st, i, k, again, p, p3, bnd, l0, tap_layers, tail ? (int) tail_pos.size() : -1, read_last);
+        if (!L.read(L.st, i, k, again, p, p3, bnd, l0, tap_layers, tail ? (int) tail_pos.size() : -1, read_last, kChunk, nullptr,
+                    err))
+            return false;
         std::vector<Region> cells = cell_regions(m, st, L.st, ai0, p, T);
         {   // its cells out beside the next chunk's read
             const core::OnDevice on(L.dev);
@@ -328,9 +330,9 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     const int tf = lc == chunks - 1 ? t_last : T;
     const int32_t* bf = tf == T ? bnd : bnd + 2;
     chunk_start(m, st, tokens + (size_t) lc * T, nullptr, tf, pos3 + (size_t) lc * T * 3, bf);
-    chunk_layers(m, st, tf, pf, 0, l0, mtaps);
+    if (!chunk_layers(m, st, tf, pf, 0, l0, mtaps, false, err)) return false;
     cudaStreamWaitEvent(ms, L.back, 0);
-    chunk_layers(m, st, tf, pf, l0, g.n_layers, mtaps);
+    if (!chunk_layers(m, st, tf, pf, l0, g.n_layers, mtaps, false, err)) return false;
     // the drafter's features of the stage's chunks its ring keeps: the main card's own taps, then the projections of the
     // rows of the target layers the card read, as a read on the main card makes them; their cells in order, before the
     // main card's chunks' (chunk_finish), so every slot of the ring ends as a read on the main card leaves it
@@ -343,9 +345,9 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
             cudaMemcpyAsync(m.cs.dacc, L.mtail[j], (size_t) T * H * 4, cudaMemcpyDeviceToDevice, ms);
             for (size_t q = 0; q < ltaps.size(); ++q) {
                 cudaMemcpyAsync(m.cs.x, L.tap_rows[j * (size_t) L.n_taps + q], (size_t) T * H * 2, cudaMemcpyHostToDevice, ms);
-                chunk_tap(m, st, T, bd, (size_t) ltaps[q]);
+                if (!chunk_tap(m, st, T, bd, (size_t) ltaps[q], err)) return false;
             }
-            block_ctx_chunk(m, st, m.cs.dacc, T, tail_pos[j]);
+            if (!block_ctx_chunk(m, st, m.cs.dacc, T, tail_pos[j], err)) return false;
         }
         cudaMemcpyAsync(m.cs.dacc, kept, (size_t) tf * H * 4, cudaMemcpyDeviceToDevice, ms);
         cudaMemcpyAsync(m.cs.bounds, bf, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, ms);
@@ -358,7 +360,7 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
         if (c > lc) {
             const int64_t pc = pos + (int64_t) c * T;
             chunk_start(m, st, tokens + (size_t) c * T, nullptr, tc, pos3 + (size_t) c * T * 3, tc == T ? bnd : bnd + 2);
-            chunk_layers(m, st, tc, pc, 0, g.n_layers, mtaps);
+            if (!chunk_layers(m, st, tc, pc, 0, g.n_layers, mtaps, false, err)) return false;
             if (!chunk_finish(m, st, tc, pc, err)) return false;
         }
         e = cudaStreamSynchronize(ms);

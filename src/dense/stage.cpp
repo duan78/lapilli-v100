@@ -69,8 +69,8 @@ void Stage::send(Model& m, SessionState& st, int k, bool again, float* tail) {
     cudaEventRecord(handed[k], m_out);
 }
 
-void Stage::read(SessionState& ps, int i, int k, bool again, int64_t p, const int32_t* p3, const int32_t* bnd, int l0,
-                 const std::vector<int>& tap_layers, int tail, bool read_last, int T, uint8_t* last) {
+bool Stage::read(SessionState& ps, int i, int k, bool again, int64_t p, const int32_t* p3, const int32_t* bnd, int l0,
+                 const std::vector<int>& tap_layers, int tail, bool read_last, int T, uint8_t* last, std::string& err) {
     const core::OnDevice on(dev);
     Model& lm = *model;
     const int n = lm.le;   // a middle card of a split stops at its own last layer
@@ -92,16 +92,17 @@ void Stage::read(SessionState& ps, int i, int k, bool again, int64_t p, const in
         for (size_t q = 0; q < tap_layers.size(); ++q) {
             const int tl = tap_layers[q];
             if (tl >= n) break;
-            chunk_layers(lm, ps, T, p, at, tl + 1, nullptr, read_last);
+            if (!chunk_layers(lm, ps, T, p, at, tl + 1, nullptr, read_last, err)) return false;
             cudaMemcpyAsync(tap_rows[(size_t) tail * (size_t) n_taps + q], lm.cs.x, bytes, cudaMemcpyDeviceToHost, ls);
             at = tl + 1;
         }
         cudaEventRecord(taps_ready, ls);
     }
-    chunk_layers(lm, ps, T, p, at, n, nullptr, read_last);
+    if (!chunk_layers(lm, ps, T, p, at, n, nullptr, read_last, err)) return false;
     if (last) cudaMemcpyAsync(last, lm.cs.x, (size_t) T * lm.g.n_embd * 2, cudaMemcpyDeviceToHost, ls);
     cudaEventRecord(stage_ev[2 * (size_t) i + 1], ls);
     cudaEventRecord(l_done[k], ls);
+    return true;
 }
 
 bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::string& err, int layer_end) {

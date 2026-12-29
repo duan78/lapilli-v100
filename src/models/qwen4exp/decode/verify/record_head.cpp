@@ -254,8 +254,10 @@ bool Verifier::WindowRecorder::head() {
                 u.out[0].y = v_.head_logits_;
                 u.out[0].ldy = v_.n_vocab_;
                 u.out[0].n = (int) v_.n_vocab_;
-                lora::down(d, lora::X::F32, v_.head_mixed_, N, (int) N, T, v_.lora_mix_d_, v_.lora_h_, v_.lora_tables_->hr, cs);
-                lora::up(u, T, v_.lora_mix_d_, v_.lora_h_, v_.lora_tables_->hr, cs);
+                if (!lora::down(d, lora::X::F32, v_.head_mixed_, N, (int) N, T, v_.lora_mix_d_, v_.lora_h_, v_.lora_tables_->hr,
+                                cs, err) ||
+                    !lora::up(u, T, v_.lora_mix_d_, v_.lora_h_, v_.lora_tables_->hr, cs, err))
+                    return false;
             }
         }
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that

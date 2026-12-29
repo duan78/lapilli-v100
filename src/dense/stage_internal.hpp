@@ -60,8 +60,8 @@ public:
     /// The stage's card reads layers [l0, n) of chunk slot k as it lands, on `ps`'s stream, between stage_ev[2i] and
     /// stage_ev[2i + 1]; with `tail` >= 0 the rows of the drafter's target layers `tap_layers` (those at or past l0) go to
     /// tap_rows[tail].
-    void read(SessionState& ps, int i, int k, bool again, int64_t p, const int32_t* p3, const int32_t* bnd, int l0,
-              const std::vector<int>& tap_layers, int tail, bool read_last, int T = kChunk, uint8_t* last = nullptr);
+    bool read(SessionState& ps, int i, int k, bool again, int64_t p, const int32_t* p3, const int32_t* bnd, int l0,
+              const std::vector<int>& tap_layers, int tail, bool read_last, int T, uint8_t* last, std::string& err);
     /// The layer split's: its decode hand-off (both models point at it).
     SplitHand split_hand;
     uint8_t* hand_mem = nullptr;                 // page-locked, mapped: split_hand's buffers

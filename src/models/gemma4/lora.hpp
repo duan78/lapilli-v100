@@ -79,8 +79,8 @@ public:
     /// The adapters of `mask` that change group `grp` of layer `l`, added to its outputs `outs` (`nout` of them, in the
     /// group's order: q, k[, v]; o; gate, up; down): x the product's input rows (`k` values, ld `ldx`), `s` the mixes and h
     /// on the card. Nothing is launched when none of them changes the group there.
-    void apply(int l, LoraGroup grp, uint8_t mask, kernels::lora::X form, const void* x, int64_t ldx, int k, int rows,
-               const LoraScratch& s, const LoraOut* outs, int nout, cudaStream_t st) const;
+    bool apply(int l, LoraGroup grp, uint8_t mask, kernels::lora::X form, const void* x, int64_t ldx, int k, int rows,
+               const LoraScratch& s, const LoraOut* outs, int nout, cudaStream_t st, std::string& err) const;
     /// Bumped by every placement and drop: the graphs captured with adapters before it are stale.
     uint64_t generation() const { return gen_; }
 

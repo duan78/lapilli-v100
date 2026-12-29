@@ -9,15 +9,12 @@
 // recursion), so that none of them leaves the registers.
 #include "basalt/kernels/lora.hpp"
 
-#include "basalt/log.hpp"
-
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdlib>
 
 namespace basalt::kernels::lora {
 namespace {
@@ -237,16 +234,12 @@ __global__ void __launch_bounds__(kThreads, 4) up_kernel(const UpArgs p) {
     }
 }
 
-[[noreturn]] void refuse(const char* what) {
-    basalt::log::error("basalt lora", "%s", what);
-    std::exit(1);
-}
-
-void launched(const char* what) {
+bool launched(const char* what, std::string& err) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
-        basalt::log::error("basalt lora", "%s: %s", what, cudaGetErrorString(e));
-        std::exit(1);
+        err = std::string(what) + ": " + cudaGetErrorString(e);
+        return false;
     }
+    return true;
 }
 
 bool aligned16(const void* p) { return ((uintptr_t) p & 15u) == 0; }
@@ -271,7 +264,7 @@ int sms() {
 }
 
 template <X kX>
-void down_launch(const DownArgs& a, int rmax, void* stream) {
+bool down_launch(const DownArgs& a, int rmax, void* stream, std::string& err) {
     // the largest tile that still gives every SM two blocks (8 warps a block, a tile a warp)
     const auto blocks = [&](int mt, int mj) { return ((long long) (a.rows + mt - 1) / mt * (rmax / mj) + kWarps - 1) / kWarps; };
     const long long want = 2LL * sms();
@@ -283,13 +276,14 @@ void down_launch(const DownArgs& a, int rmax, void* stream) {
         down_kernel<kX, 2, 2><<<dim3((unsigned) blocks(2, 2), (unsigned) a.d.n), block, 0, s>>>(a);
     else
         down_kernel<kX, 1, 1><<<dim3((unsigned) blocks(1, 1), (unsigned) a.d.n), block, 0, s>>>(a);
-    launched("lora down");
+    return launched("lora down", err);
 }
 
 }  // namespace
 
-void down(const Down& d, X form, const void* x, int64_t ldx, int k, int rows, const Mix* mix, float* h, int hr, void* stream) {
-    if (rows <= 0 || d.n <= 0) return;
+bool down(const Down& d, X form, const void* x, int64_t ldx, int k, int rows, const Mix* mix, float* h, int hr, void* stream,
+          std::string& err) {
+    if (rows <= 0 || d.n <= 0) return true;
     const int64_t xbytes = form == X::F32 ? 4 : 2;
     bool ok = d.n <= kAdapters && k > 0 && k % 8 == 0 && hr > 0 && hr % 8 == 0 && x != nullptr && aligned16(x) && ldx >= k &&
               (ldx * xbytes) % 16 == 0 && mix != nullptr && h != nullptr && aligned16(h);
@@ -299,15 +293,18 @@ void down(const Down& d, X form, const void* x, int64_t ldx, int k, int rows, co
              d.id[i] < 128 && (i == 0 || d.id[i] > d.id[i - 1]);
         rmax = std::max(rmax, d.rank[i]);
     }
-    if (!ok) refuse("lora down: an argument outside the kernel's contract");
+    if (!ok) {
+        err = "lora down: an argument outside the kernel's contract";
+        return false;
+    }
     const DownArgs a{d, x, ldx, k, rows, hr, mix, h};
-    if (form == X::F32) down_launch<X::F32>(a, rmax, stream);
-    else if (form == X::BF16) down_launch<X::BF16>(a, rmax, stream);
-    else down_launch<X::F16>(a, rmax, stream);
+    if (form == X::F32) return down_launch<X::F32>(a, rmax, stream, err);
+    else if (form == X::BF16) return down_launch<X::BF16>(a, rmax, stream, err);
+    else return down_launch<X::F16>(a, rmax, stream, err);
 }
 
-void up(const Up& u, int rows, const Mix* mix, const float* h, int hr, void* stream) {
-    if (rows <= 0 || u.n <= 0 || u.nout <= 0) return;
+bool up(const Up& u, int rows, const Mix* mix, const float* h, int hr, void* stream, std::string& err) {
+    if (rows <= 0 || u.n <= 0 || u.nout <= 0) return true;
     bool ok = u.n <= kAdapters && u.nout <= kOuts && mix != nullptr && h != nullptr && aligned16(h) && hr > 0 && hr % 8 == 0;
     int nmax = 0;
     for (int z = 0; z < u.nout && ok; ++z) {
@@ -320,13 +317,16 @@ void up(const Up& u, int rows, const Mix* mix, const float* h, int hr, void* str
                      o.r0[i] + o.rank[i] <= hr && std::isfinite(o.unscale[i]);
     }
     for (int i = 0; i < u.n && ok; ++i) ok = u.id[i] >= 0 && u.id[i] < 128 && (i == 0 || u.id[i] > u.id[i - 1]);
-    if (!ok) refuse("lora up: an argument outside the kernel's contract");
+    if (!ok) {
+        err = "lora up: an argument outside the kernel's contract";
+        return false;
+    }
     const UpArgs a{u, rows, hr, mix, h};
     const auto s = (cudaStream_t) stream;
     const unsigned gx = (unsigned) ((nmax + kThreads - 1) / kThreads), gz = (unsigned) u.nout;
     if (rows <= 4) up_kernel<4><<<dim3(gx, 1, gz), kThreads, 0, s>>>(a);
     else up_kernel<16><<<dim3(gx, (unsigned) ((rows + 15) / 16), gz), kThreads, 0, s>>>(a);
-    launched("lora up");
+    return launched("lora up", err);
 }
 
 }  // namespace basalt::kernels::lora
