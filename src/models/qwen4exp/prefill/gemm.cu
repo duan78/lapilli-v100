@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 
 
 #include <climits>
@@ -99,6 +100,9 @@ bool bf16_as_f16_here() {
 constexpr int64_t kF16RowElems = (int64_t) 1 << 23;   // X's FP16 image: 8 Mi elements (16 MiB) per block of rows
 
 // One handle made ahead of time per device, taken by the first Gemm that starts there.
+// prepare_handle (cache_size, cache_fill) and init_external (Prefill::init from init_prompt_paths) are called
+// only from the load path, one stage at a time: no lock here, and a caller that ever starts a stage from
+// another thread must take one over this array first.
 cublasHandle_t g_prepared[16] = {};
 
 // A token's output must not depend on how many rows share its launch (#132).  cuBLAS picks the kernel, its tiles and
@@ -173,6 +177,7 @@ struct Pinned {
     bool warned = false;              // a width rejected the pinned algorithm and took cublasGemmEx: said once
     bool told = false;                // what runs the shape when it has none: said once
     std::map<int64_t, std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t>> bc;   // T -> (X, Y)
+    std::deque<int64_t> bc_order;                            // the widths in bc, least recently used first
     // (Lapilli) the algorithms cuBLAS ranked first around a width class (note_first), compared once with the pinned one; and
     // for each class the one it runs (an index into `alts`, -1: the pinned algorithm)
     struct Alt {
@@ -253,11 +258,17 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     return p;
 }
 
-// (X, Y) layouts of one width of a shape, made once.
+constexpr size_t kBcMax = 64;   // the widths kept per shape: chunk widths repeat, and a new one evicts the least used
+
+// (X, Y) layouts of one width of a shape, made once and kept for the shape's life, least recently used first.
 std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t> pinned_layouts(Pinned& p, int type, int64_t N, int64_t K, int64_t T,
                                                                         int64_t ldy) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
-    if (const auto it = p.bc.find(T); it != p.bc.end()) return it->second;
+    if (const auto it = p.bc.find(T); it != p.bc.end()) {
+        p.bc_order.erase(std::remove(p.bc_order.begin(), p.bc_order.end(), T), p.bc_order.end());
+        p.bc_order.push_back(T);
+        return it->second;
+    }
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     if (cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) T, K) != CUBLAS_STATUS_SUCCESS ||
         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) T, ldy) != CUBLAS_STATUS_SUCCESS) {
@@ -265,6 +276,17 @@ std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t> pinned_layouts(Pinned&
         if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
         return {nullptr, nullptr};
     }
+    if (p.bc.size() >= kBcMax && !p.bc_order.empty()) {      // the least recently used width goes, its layouts destroyed
+        const int64_t old = p.bc_order.front();
+        p.bc_order.pop_front();
+        const auto gone = p.bc.find(old);
+        if (gone != p.bc.end()) {
+            if (gone->second.first != nullptr) cublasLtMatrixLayoutDestroy(gone->second.first);
+            if (gone->second.second != nullptr) cublasLtMatrixLayoutDestroy(gone->second.second);
+            p.bc.erase(gone);
+        }
+    }
+    p.bc_order.push_back(T);
     return p.bc.emplace(T, std::make_pair(b, c)).first->second;
 }
 
@@ -727,9 +749,10 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     return true;
 }
 
-// the two FP16 images, made at their first use and grown when a product needs more; false: keep BF16
+// the two FP16 images, made at their first use and grown when a product needs more; false: keep BF16.
+// A failed allocation is not latched: the next call retries (VRAM may have come back), and the refusal is said once.
 bool Gemm::f16_images(int64_t w_elems, int64_t x_elems) {
-    if (f16_failed_) return false;
+    f16_failed_ = false;
     if (w_elems > wh_elems_) {
         if (wh_) cudaFree(wh_);
         wh_ = nullptr;
@@ -744,7 +767,10 @@ bool Gemm::f16_images(int64_t w_elems, int64_t x_elems) {
         if (cudaMalloc(&xh_, (size_t) x_elems * 2) != cudaSuccess) { cudaGetLastError(); xh_ = nullptr; f16_failed_ = true; }
         else xh_elems_ = x_elems;
     }
-    if (f16_failed_) basalt::log::warn("basalt", "prefill gemm: no room for the FP16 images (Volta): the BF16 products stay on SIMT");
+    if (f16_failed_ && !f16_warned_) {
+        f16_warned_ = true;
+        basalt::log::warn("basalt", "prefill gemm: no room for the FP16 images (Volta): the BF16 products stay on SIMT");
+    }
     return !f16_failed_;
 }
 

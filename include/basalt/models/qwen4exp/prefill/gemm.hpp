@@ -106,7 +106,8 @@ private:
     void* wh_ = nullptr;
     void* xh_ = nullptr;
     int64_t wh_elems_ = 0, xh_elems_ = 0;
-    bool f16_failed_ = false;
+    bool f16_failed_ = false;      // the last f16_images attempt: retried at the next call, never latched
+    bool f16_warned_ = false;      // the refusal, said once
     bool narrow(int64_t T, int64_t N, int64_t K, int64_t ldy, bool takes) const;
     unsigned* counts_ = nullptr;   // hc_reads: the streams done of each tile of a launch
     int direct_tile(const uint16_t* X, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
