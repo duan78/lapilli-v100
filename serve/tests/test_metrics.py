@@ -641,6 +641,106 @@ class PerGpu(unittest.TestCase):
         r = nv.read()
         self.assertEqual((r["mem_used"], r["mem_total"]), (8 << 30, 16 << 30))
 
+    def test_read_caches_static_fields_and_throttles_pcie_throughput(self):
+        """(Lapilli) the 1 Hz loop keeps reading the live values, but the enforced power limit and the card's highest
+        PCIe generation are read once, and the PCIe throughput at most once per 5 s (the last value is repeated)."""
+        calls = collections.Counter()
+
+        class CountingLib:
+            @staticmethod
+            def _set(ref, value):
+                ref._obj.value = value
+                return 0
+
+            def nvmlDeviceGetUtilizationRates(self, dev, ref):
+                calls["util"] += 1
+                ref.gpu, ref.memory = 42, 10
+                return 0
+
+            def nvmlDeviceGetMemoryInfo_v2(self, dev, ref):
+                calls["mem"] += 1
+                ref.total, ref.free, ref.used = 32 << 30, 12 << 30, 20 << 30
+                return 0
+
+            def nvmlDeviceGetTemperature(self, dev, _type, ref):
+                calls["temp"] += 1
+                return self._set(ref, 41)
+
+            def nvmlDeviceGetPowerUsage(self, dev, ref):
+                calls["power"] += 1
+                return self._set(ref, 250000)
+
+            def nvmlDeviceGetEnforcedPowerLimit(self, dev, ref):
+                calls["limit"] += 1
+                return self._set(ref, 450000)
+
+            def nvmlDeviceGetCurrPcieLinkGeneration(self, dev, ref):
+                calls["gen"] += 1
+                return self._set(ref, 3)
+
+            def nvmlDeviceGetMaxPcieLinkGeneration(self, dev, ref):
+                calls["gen_max"] += 1
+                return self._set(ref, 4)
+
+            def nvmlDeviceGetCurrPcieLinkWidth(self, dev, ref):
+                calls["width"] += 1
+                return self._set(ref, 16)
+
+            def nvmlDeviceGetPcieThroughput(self, dev, direction, ref):
+                calls["throughput"] += 1
+                return self._set(ref, 2048 if direction.value else 1024)   # RX 2 MiB/s, TX 1 MiB/s
+
+            def nvmlDeviceGetClockInfo(self, dev, _type, ref):
+                calls["clock"] += 1
+                return self._set(ref, 1800)
+
+            def nvmlDeviceGetCurrentClocksEventReasons(self, dev, ref):
+                calls["reasons"] += 1
+                return self._set(ref, 0)
+
+        nv = telemetry._Nvml.__new__(telemetry._Nvml)
+        nv.lib, nv.dev = CountingLib(), ctypes.c_void_p(1)
+        first = nv.read()
+        self.assertEqual((first["power_limit"], first["pcie_gen_max"]), (450.0, 4))
+        self.assertEqual((first["pcie_rx_mb"], first["pcie_tx_mb"]), (2.0, 1.0))
+        for _ in range(3):
+            nv.read()
+        self.assertEqual((calls["limit"], calls["gen_max"]), (1, 1))    # static: once
+        self.assertEqual(calls["throughput"], 2)                        # rx + tx, first read only
+        self.assertEqual(calls["util"], 4)                              # the live values, every second
+        nv._pcie_at = 0.0                                               # five seconds gone
+        nv.read()
+        self.assertEqual(calls["throughput"], 4)
+        self.assertEqual((calls["limit"], calls["gen_max"]), (1, 1))
+
+    def test_reader_caches_the_device_handle(self):
+        from unittest import mock
+        calls = {"handle": 0}
+
+        class FakeLib:
+            def nvmlInit_v2(self):
+                return 0
+
+            def nvmlDeviceGetHandleByIndex_v2(self, idx, ref):
+                calls["handle"] += 1
+                ref._obj.value = idx.value + 1
+                return 0
+
+        saved = (telemetry._nvml_lib, telemetry._nvml_ready, dict(telemetry._readers))
+        telemetry._nvml_lib, telemetry._nvml_ready = None, False
+        telemetry._readers.clear()
+        try:
+            with mock.patch.object(ctypes, "CDLL", return_value=FakeLib()):
+                a, b = telemetry.reader(0), telemetry.reader(0)
+                self.assertIs(a, b)
+                self.assertEqual(calls["handle"], 1)
+                self.assertIs(telemetry.gpu_reader(0), a)
+                self.assertEqual(calls["handle"], 1)
+        finally:
+            telemetry._nvml_lib, telemetry._nvml_ready = saved[:2]
+            telemetry._readers.clear()
+            telemetry._readers.update(saved[2])
+
     def test_disk_uses_monotonic_clock_and_clamps_counter_wrap(self):
         from types import SimpleNamespace
         from unittest import mock

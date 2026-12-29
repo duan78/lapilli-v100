@@ -72,6 +72,9 @@ class _Nvml:
     def __init__(self, index=0):
         self.lib = _load_nvml()
         self.dev = None
+        self._static = None                    # power_limit, pcie_gen_max: read once, they do not move
+        self._pcie_at = 0.0                    # last PCIe throughput read (monotonic): at most once per 5 s
+        self._pcie_rx = self._pcie_tx = None   # the last throughput, KB/s
         if self.lib is None:
             return
         try:
@@ -155,6 +158,16 @@ class _Nvml:
                 continue
         return None
 
+    def _static_fields(self) -> dict:
+        """The readings that do not move: the enforced power limit and the card's highest PCIe generation, read once."""
+        static = getattr(self, "_static", None)
+        if static is None:
+            lim = self._uint("nvmlDeviceGetEnforcedPowerLimit")
+            static = {"power_limit": lim / 1000.0 if lim is not None else None,
+                      "pcie_gen_max": self._uint("nvmlDeviceGetMaxPcieLinkGeneration")}
+            self._static = static
+        return static
+
     def read(self):
         out = {}
         u = self.Util()
@@ -183,13 +196,16 @@ class _Nvml:
         out["temp"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))          # NVML_TEMPERATURE_GPU
         mw = self._uint("nvmlDeviceGetPowerUsage")
         out["power"] = mw / 1000.0 if mw is not None else None
-        lim = self._uint("nvmlDeviceGetEnforcedPowerLimit")
-        out["power_limit"] = lim / 1000.0 if lim is not None else None
+        static = self._static_fields()
+        out["power_limit"] = static["power_limit"]
         out["pcie_gen"] = self._uint("nvmlDeviceGetCurrPcieLinkGeneration")        # drops at idle
-        out["pcie_gen_max"] = self._uint("nvmlDeviceGetMaxPcieLinkGeneration")
+        out["pcie_gen_max"] = static["pcie_gen_max"]
         out["pcie_width"] = self._uint("nvmlDeviceGetCurrPcieLinkWidth")
-        rx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(1))                 # NVML_PCIE_UTIL_RX_BYTES, KB/s
-        tx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(0))
+        if time.monotonic() - getattr(self, "_pcie_at", 0.0) >= 5.0:           # the throughput, at most once per 5 s
+            self._pcie_at = time.monotonic()
+            self._pcie_rx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(1))   # NVML_PCIE_UTIL_RX_BYTES, KB/s
+            self._pcie_tx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(0))
+        rx, tx = getattr(self, "_pcie_rx", None), getattr(self, "_pcie_tx", None)
         out["pcie_rx_mb"] = rx / 1024.0 if rx is not None else None
         out["pcie_tx_mb"] = tx / 1024.0 if tx is not None else None
         out["sm_clock"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(1))           # NVML_CLOCK_SM, MHz
@@ -203,9 +219,22 @@ THROTTLE_REASONS = ((0x4, "power cap"), (0x8, "hardware slowdown"), (0x10, "sync
                     (0x40, "hardware thermal"), (0x80, "power brake"))
 
 
+_readers: dict[int, _Nvml] = {}
+_readers_lock = threading.Lock()
+
+
+def reader(index=0) -> _Nvml:
+    """The card's reader, one per index for the process: its device handle is fetched once, not on every call."""
+    with _readers_lock:
+        g = _readers.get(index)
+        if g is None:
+            g = _readers[index] = _Nvml(index)
+        return g
+
+
 def gpu_reader(index=0):
     """The card's readings, from NVML."""
-    return _Nvml(index)
+    return reader(index)
 
 
 def machine_cards(factory=gpu_reader) -> list[dict]:

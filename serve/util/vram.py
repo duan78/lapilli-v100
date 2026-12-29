@@ -4,7 +4,7 @@ from __future__ import annotations
 import ctypes
 import os
 
-from serve.util.telemetry import _Nvml
+from serve.util.telemetry import reader
 
 
 class _ProcInfo(ctypes.Structure):
@@ -28,7 +28,7 @@ _NOT_AVAILABLE = 2**64 - 1      # NVML's answer for a process whose memory it ca
 def processes(index: int) -> list[tuple[int, int | None]]:
     """(pid, bytes of memory or None when NVML cannot read it) of the compute processes on GPU `index`; [] when NVML
     cannot say."""
-    nv = _Nvml(index)
+    nv = reader(index)
     if not nv.ok():
         return []
     for fn in ("nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetComputeRunningProcesses_v2"):
@@ -47,7 +47,7 @@ def processes(index: int) -> list[tuple[int, int | None]]:
 def gpu_count() -> int:
     """The GPUs NVML has, by trying indices (the reader has no count call of its own)."""
     n = 0
-    while n < 16 and _Nvml(n).ok():
+    while n < 16 and reader(n).ok():
         n += 1
     return n
 
@@ -76,7 +76,7 @@ def process_mib(pid: int, gpus: list[int] | None = None) -> int | None:
 def free_mib(index: int) -> int | None:
     """Free memory on GPU `index` in MiB; None when unreadable."""
     try:
-        nv = _Nvml(index)
+        nv = reader(index)
         if not nv.ok():
             return None
         m = nv.Mem()
