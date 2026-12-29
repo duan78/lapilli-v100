@@ -4,6 +4,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
@@ -438,8 +439,10 @@ bool ExpertTier::open_route(std::string& err) {
 }
 
 void ExpertTier::publish_held(cudaStream_t stream) {
+    const OnDevice od(device_);   // the event and the staging are this tier's device's, whatever the caller's stream's is
     if (held_dev_ == nullptr) return;
-    cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
+    if (const cudaError_t e = cudaEventSynchronize(held_ev_); e != cudaSuccess)   // the last publish's copies have read the staging
+        basalt::log::warn(s_.area.c_str(), "publish_held: cudaEventSynchronize: %s", cudaGetErrorString(e));
     const size_t ne = (size_t) n_expert_;
     for (int l = 0; l < n_layers_;) {
         // a run of layers that changed goes out in one copy
@@ -460,10 +463,13 @@ void ExpertTier::publish_held(cudaStream_t stream) {
         }
         int hi = l + 1;
         while (hi < n_layers_ && changed(hi)) ++hi;
-        cudaMemcpyAsync(held_dev_ + (size_t) l * ne, held_pin_ + (size_t) l * ne, (size_t) (hi - l) * ne * 4, cudaMemcpyHostToDevice, stream);
+        if (const cudaError_t e = cudaMemcpyAsync(held_dev_ + (size_t) l * ne, held_pin_ + (size_t) l * ne,
+                                                   (size_t) (hi - l) * ne * 4, cudaMemcpyHostToDevice, stream); e != cudaSuccess)
+            basalt::log::warn(s_.area.c_str(), "publish_held: cudaMemcpyAsync: %s", cudaGetErrorString(e));
         l = hi + 1;   // layer hi was checked (and is unchanged, or past the end)
     }
-    cudaEventRecord(held_ev_, stream);
+    if (const cudaError_t e = cudaEventRecord(held_ev_, stream); e != cudaSuccess)
+        basalt::log::warn(s_.area.c_str(), "publish_held: cudaEventRecord: %s", cudaGetErrorString(e));
 }
 
 kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
