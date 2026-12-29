@@ -1058,6 +1058,7 @@ def main() -> int:
     router.page_gallery = PageGallery(cache_root() / "lapilli-page", router.page_conversations)
     if router.images is not None:
         router.images.on_completed = router.page_gallery.add_job
+        router.images.gallery = router.page_gallery
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     router.door = httpd.door = door_of(a, router, page_host, page_port)

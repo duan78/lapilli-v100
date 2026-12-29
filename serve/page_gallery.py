@@ -159,6 +159,34 @@ class PageGallery:
                 raise ConversationError(404, f"this item has no {kind} here") from None
             return data, KINDS[kind][1]
 
+    def job_images(self, job_id: str) -> list[str]:
+        """A spilled job's images, base64 as the job's view carries them, read from its files `<job_id>-<i>.png` on
+        demand (Images._spill dropped them from RAM; the files are there because the gallery kept the job)."""
+        if not isinstance(job_id, str) or not ID_RE.fullmatch(job_id):
+            return []
+        with self._lock:
+            out = []
+            i = 0
+            while (f := self.dir / f"{job_id}-{i}{KINDS['image'][0]}").is_file():
+                try:
+                    out.append(base64.b64encode(f.read_bytes()).decode())
+                except OSError:
+                    break
+                i += 1
+            return out
+
+    def job_file(self, job_id: str, part: str) -> bytes | None:
+        """A spilled video job's video or poster, from its files `<job_id>-0.mp4` / `<job_id>-0.jpg` (as add_job
+        stored them); None when the gallery does not hold it."""
+        if not isinstance(job_id, str) or not ID_RE.fullmatch(job_id) or part not in ("video", "poster"):
+            return None
+        with self._lock:
+            f = self.dir / f"{job_id}-0{KINDS[part][0]}"
+            try:
+                return f.read_bytes()
+            except OSError:
+                return None
+
     def put(self, item, files) -> dict:
         """An item of a browser's own gallery joining the server's, with its files (base64). An item never changes (its id is
         its job's): one the server holds, or deleted here after it was made, changes nothing."""

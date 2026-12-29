@@ -742,6 +742,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     jid, part = path[len("/api/images/jobs/"):].rsplit("/", 1)
                     job = im.get(jid) if im else None
                     data = getattr(job, part, None) if job is not None else None
+                    if not data and job is not None and job.spilled:
+                        data = im.gallery_file(job.id, part)
                     if not data:
                         self._json(404, {"error": {"message": f"no {part} for this job"}})
                     else:
@@ -760,7 +762,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._json(404, {"error": {"message": "no such image job"}})
                     else:
                         q = parse_qs(urlsplit(self.path).query)
-                        self._json(200, job.view(with_images=q.get("images", ["1"])[0] != "0"))
+                        self._json(200, im.view(job, with_images=q.get("images", ["1"])[0] != "0"))
             elif path == "/api/voice":                       # (Lapilli, v0.14) About > Voice: its settings, its files, what runs
                 if self._authorized():
                     v = getattr(router, "voice", None)

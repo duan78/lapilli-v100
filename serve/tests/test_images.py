@@ -17,6 +17,8 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
+from serve import page_conversations as C
+from serve import page_gallery as G
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.images import AREA_MAX, Images, ImagesConfig, ImagesError, card_compute_cap, check, openai_params
@@ -213,6 +215,31 @@ class Switch(unittest.TestCase):
         self.assertFalse(self.images._alive())
         self.assertTrue(self.engine.alive())
         self.assertEqual(self.engine.starts, 2)
+
+    def test_after_forty_jobs_no_refs_and_images_from_disk(self):
+        # (Lapilli) the forty kept jobs used to hold every ref and every image in RAM; the gallery kept them on disk
+        # at _finish, so the jobs keep neither: the refs are purged and the images are served from the gallery's files
+        sw = C.PageConversations(Path(self.tmp.name) / "lapilli-page")
+        gallery = G.PageGallery(Path(self.tmp.name) / "lapilli-page", sw)
+        sw.share(True)
+        self.images.on_completed = gallery.add_job
+        self.images.gallery = gallery
+        self.addCleanup(setattr, self.images, "on_completed", None)
+        self.addCleanup(setattr, self.images, "gallery", None)
+        jobs = []
+        for i in range(40):
+            jobs.append(self.run_job(model="base", refs=[REF]) if i == 0 else self.run_job())
+        self.assertEqual(len(self.images.jobs), 40)
+        for job in self.images.jobs.values():
+            self.assertNotIn("refs", job.params)
+            self.assertTrue(job.spilled, job.id)
+            self.assertEqual(job.images, [])
+        last = jobs[-1]
+        self.assertEqual(last.spilled_count, 1)
+        served = self.images.view(last)
+        self.assertEqual((served["count"], len(served["images"])), (1, 1))
+        self.assertEqual(base64.b64decode(served["images"][0]), (gallery.dir / f"{last.id}-0.png").read_bytes())
+        self.assertEqual(gallery.fichier(f"{last.id}-0", "image")[0], base64.b64decode(served["images"][0]))
 
     def test_what_sd_server_is_asked(self):
         self.run_job()

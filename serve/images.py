@@ -164,18 +164,24 @@ class Job:
     remote: str | None = None       # sd-server's job id
     cancel: bool = False
     done: threading.Event = field(default_factory=threading.Event)
+    spilled: bool = False           # the gallery kept the blobs on disk at _finish: images/video/poster are gone from RAM
+    spilled_count: int = 0          # how many images the gallery kept, when spilled
+    spilled_video: tuple[int, int] | None = None   # (video bytes, poster bytes), when a spilled video
 
     def view(self, with_images: bool = True) -> dict:
         out = {"id": self.id, "state": self.state, "source": self.source, "created": self.created, "started": self.started,
                "finished": self.finished, "params": {k: v for k, v in self.params.items() if k != "refs"},
                "refs": len(self.params.get("refs") or []), "progress": self.progress, "preview": self.preview,
-               "error": self.error, "count": len(self.images), "now": time.time(),
+               "error": self.error, "count": self.spilled_count if self.spilled else len(self.images), "now": time.time(),
                "kind": MODELS.get(self.params.get("model"), {}).get("kind", "image")}
         if self.video is not None:
             out["video"] = dict(self.video_info or {}, bytes=len(self.video), mime="video/mp4",
                                 poster=len(self.poster) if self.poster else 0)
+        elif self.spilled and self.spilled_video is not None:
+            out["video"] = dict(self.video_info or {}, bytes=self.spilled_video[0], mime="video/mp4",
+                                poster=self.spilled_video[1])
         if with_images:
-            out["images"] = list(self.images)
+            out["images"] = list(self.images)      # [] when spilled: Images.view fills it from the gallery's files
         return out
 
 
@@ -357,6 +363,7 @@ class Images:
         # (Lapilli) the page's gallery kept by the server (serve/page_gallery.py, PageGallery.add_job): a finished job's images go
         # in before the job is seen finished, so every device's gallery has them by then
         self.on_completed = None
+        self.gallery = None             # the same PageGallery, to serve a spilled job's blobs from its files on demand
         # (Lapilli) the tab's "Install": a model's files from the catalog, into the model folder
         self.installer = Installer(cfg.models, sd_cli_next_to(cfg.server), cap=lambda proc: _cap(proc, cfg.cap_gib, "sd-cli"))
         self.new_files = False                  # (v0.18) an install ended while sd-server was at work: it stops after that job
@@ -433,7 +440,8 @@ class Images:
         with self.lock:
             # without their previews: a stopped or failed job keeps its last one (its own route gives it), forty of them
             # would weigh hundreds of KB here
-            jobs = [{k: v for k, v in self.jobs[i].view(with_images=False).items() if k != "preview"} for i in self.order[:JOBS_KEPT]]
+            jobs = [{k: v for k, v in self.view(self.jobs[i], with_images=False).items() if k != "preview"}
+                    for i in self.order[:JOBS_KEPT]]
             server = self.server_state if self._alive() else "stopped"
         install = {k: self._plan(k) for k in MODELS if k not in files}
         return {"configured": True, "server": server, "card": self.cfg.card,
@@ -513,16 +521,40 @@ class Images:
 
     def _finish(self, job: Job, state: str, error: str | None = None) -> None:
         job.finished = time.time()
+        kept = 0
         if state == "completed" and self.on_completed is not None:
             try:
-                self.on_completed(job)
+                kept = self.on_completed(job) or 0
             except Exception as e:                      # the gallery never fails the job
                 job.error = str(e)                      # (v0.18) the page that asked for it says so
                 print(f"[server] the gallery could not keep {job.id}: {e}", flush=True)
+        job.params.pop("refs", None)                    # the generation is over: the refs weigh MBs and are never read again
+        if kept:                                        # the gallery kept the blobs on disk: let RAM go, serve on demand
+            self._spill(job)
         job.state = state
         if error:
             job.error = error
         job.done.set()
+
+    def _spill(self, job: Job) -> None:
+        """The gallery kept this job's blobs on disk: drop them from RAM (up to forty kept jobs would hold their images and
+        previews in memory for ever); `view` and the video/poster routes serve them from the gallery's files on demand."""
+        job.spilled_count = len(job.images)
+        if job.video is not None:
+            job.spilled_video = (len(job.video), len(job.poster) if job.poster else 0)
+        job.images, job.video, job.poster, job.preview = [], None, None, None
+        job.spilled = True
+
+    def view(self, job: Job, with_images: bool = True) -> dict:
+        """A job's view; a spilled job's images come from the gallery's files, not from RAM."""
+        out = job.view(with_images=False)
+        if with_images:
+            out["images"] = self.gallery.job_images(job.id) if job.spilled and self.gallery is not None else list(job.images)
+        return out
+
+    def gallery_file(self, job_id: str, part: str) -> bytes | None:
+        """A spilled job's video or poster, from the gallery's files; None when the gallery does not hold it."""
+        return self.gallery.job_file(job_id, part) if self.gallery is not None else None
 
     def _work(self) -> None:
         while True:
