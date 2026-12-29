@@ -5,6 +5,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -411,9 +412,16 @@ bool PeerExperts::idle(std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
     {
         On on(device_);
-        // spin on the stream (a blocking sync would sleep the pool thread and wake it late)
+        // spin on the stream (a blocking sync would sleep the pool thread and wake it late), bounded by a real-clock
+        // deadline: a stream that never goes idle is a stuck tier, not a slow one, and the spin must not hang the run
+        const auto deadline = t0 + std::chrono::seconds(30);
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                err = "peer experts: the stream did not go idle";
+                return false;
+            }
+            for (int i = 0; i < 64; ++i) basalt::platform::cpu_relax();
         }
         if (!ck(e, "finish", err)) return false;
     }
@@ -679,6 +687,7 @@ bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_
     std::sort(copies.begin(), copies.end(),
               [](const Copy& x, const Copy& y) { return std::less<const uint8_t*>()(x.src, y.src); });
     wake_failed_ = false;
+    if (wake_thread_.joinable()) wake_thread_.join();   // a wake still running must end before its slot is reassigned
     wake_thread_ = std::thread([this, ready, copies = std::move(copies)] {
         On on(device_);
         for (const Copy& c : copies)
