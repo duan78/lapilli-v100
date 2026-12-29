@@ -218,6 +218,21 @@ void Verifier::give_back() {
     exec_bm_.clear();
     commit_bm_.clear();
     bm_used_.clear();
+    // the solo sets and the GDN commits too, before the arenas they were captured against go: a graph left
+    // alive would launch (or be destroyed) over freed memory
+    for (auto& kv : solo_sets_) {
+        for (auto& e : kv.second.exec)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        for (auto& e : kv.second.exec_nr)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        for (auto& row : kv.second.commit)
+            for (auto& e : row)
+                if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    }
+    solo_sets_.clear();
+    for (auto& kv : commit_gm_)
+        if (kv.second) { cudaGraphExecDestroy(kv.second); kv.second = nullptr; }
+    commit_gm_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
 }

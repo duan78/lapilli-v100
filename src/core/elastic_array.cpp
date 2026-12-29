@@ -28,8 +28,8 @@ ElasticArray::~ElasticArray() {
         cudaFree(base_);
         return;
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) return;
-    for (const Extent& e : extents_) {
+    if (cudaDeviceSynchronize() != cudaSuccess) (void) cudaGetLastError();   // a failed sync must not leak the extents:
+    for (const Extent& e : extents_) {                                        // drain the latched error, then free anyway
         if (reservoir_) {
             if (vmm::unmap_only(base_ + e.off, e.bytes)) reservoir_->give(e.handle);
         } else {
