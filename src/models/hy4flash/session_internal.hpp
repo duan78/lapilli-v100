@@ -770,7 +770,9 @@ private:
     bool active_state_ = false;            // the slot's drafter is made (its pooled memory backs with its first position)
     std::array<core::PooledKv, 2> pk_;     // each card's caches and slot state, backed from the card's KV pool
     int64_t backed_ = 0;   // positions every card's memory is backed for
-    std::vector<int32_t> hist_, picks_;
+    std::vector<int32_t> hist_;
+    int32_t* picks_ = nullptr;   // pinned [kMaxWindow]: a window's picks, read after pick()'s sync (a pageable
+                                 // D2H stages through a bounce buffer and blocks the enqueue call)
     core::HeadDraws draws_;                // the request's bias and the requests on the head rows, on the head card
     int* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

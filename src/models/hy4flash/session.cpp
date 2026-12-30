@@ -134,6 +134,7 @@ bool Session::init_card(int card, std::string& err) {
     if (card == head) {
         pick_ = (int32_t*) alloc(4 * 32, ok);
         pick_h_ = (int32_t*) pin(kMaxWindow);
+        picks_ = (int32_t*) pin(kMaxWindow);
     }
     stride_ = m_.expert_stride();
     for (Stage& b : stage_)

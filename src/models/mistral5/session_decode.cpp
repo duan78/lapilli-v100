@@ -29,6 +29,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
+    bool stream_idle = false;   // the stream was synced and nothing has been queued on it since (single-card path)
     for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
         const int n = std::min(w_.R, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
@@ -134,16 +135,19 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                               r.sampling->dyna_low == r.sampling->dyna_high;
         const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
+        stream_idle = false;   // forward queued the window's work
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
         bool compact = false;
         const int32_t* p = draw(r, t0, head, stream_, err, &compact);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
+        stream_idle = true;   // the stream was synced and the logits' device_copy below is synchronous
         if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
             p = draw(r, t0, head, stream_, err, nullptr);
             if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the pick failed"};
+            stream_idle = true;
         }
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
@@ -162,7 +166,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 return {model::Status::Error, "mistral5: the tensor pair's window failed"};
             }
         }
-    } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
+    } else if (!stream_idle && core::window_sync::host_sync(stream_) != cudaSuccess) {
         return {model::Status::Error, "mistral5: the window failed"};
     }
     stale_ = false;

@@ -70,6 +70,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         cs_[1].lossy = cs_[1].tier && cs_[1].tier->route_lossy() ? cs_[1].tier.get() : nullptr;
     set_card(m_.head_card());   // the drafter runs there
     dfly_.begin_window(r.pos);   // DFLY HOOK
+    bool stream_idle = false;   // the stream was synced and nothing has been queued on it since
     for (int t0 = 0; t0 < r.n_tokens; t0 += kMaxWindow) {
         const int n = std::min(kMaxWindow, r.n_tokens - t0);
         dfly_.run(t0);   // DFLY HOOK
@@ -79,16 +80,21 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         graphs_ = use_graphs_ && m_.diag_dump().empty() && !rope_on_ && n <= kMaxWindow && n <= arows_;
         const bool ran = run_rows(r.tokens + t0, n, r.pos + t0, head, err);
         graphs_ = false;
+        stream_idle = false;   // run_rows queued the window's work
         if (!ran) return {model::Status::Error, "hy4flash: " + err};   // run_rows leaves the session on the head card
         dfly_.run(-1);   // DFLY HOOK
         if (!want) continue;
         if (!pick(r, t0, head, err)) return {model::Status::Error, "hy4flash: " + err};
+        stream_idle = true;   // pick() synced the stream
         if (r.row_tokens)
             for (int i = 0; i < n; ++i) r.row_tokens[t0 + i] = picks_[(size_t) i];
         if (last && r.next_token) *r.next_token = picks_[(size_t) head - 1];
-        if (last && r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
+        if (last && r.logits) {
+            cudaMemcpyAsync(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
+            stream_idle = false;   // the logits' D2H still to wait for
+        }
     }
-    if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
+    if (!stream_idle && core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
     if (split_ && card_ != 0) cudaStreamSynchronize(cs_[0].stream);   // card 0's tail (idle by now) before the next call
     turn_count(r.n_tokens);
     return {};
@@ -167,8 +173,8 @@ void Session::dump(const std::string& name, const float* d, int64_t n) {
 // The picks of the last `rows` rows of logits_ (row t of the window is draw counter + t0 + t).
 bool Session::pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
     if (!draw(r, t0, rows, stream_, err)) return false;
-    picks_.assign((size_t) rows, 0);
-    if (cudaMemcpyAsync(picks_.data(), pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || core::window_sync::host_sync(stream_) != cudaSuccess) {
+    if (cudaMemcpyAsync(picks_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        core::window_sync::host_sync(stream_) != cudaSuccess) {
         err = "the pick failed";
         return false;
     }
