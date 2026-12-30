@@ -18,6 +18,7 @@
 // bits, so it only has to be exact.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -94,6 +95,18 @@ F16_HD inline uint32_t f16_from_bf16_two(uint32_t two) {
 F16_HD inline uint16_t f16_row(float v) {
     const uint32_t h = f16_from_f32(v), mag = h & 0x7FFFu;
     return (uint16_t) ((h & 0x8000u) | (mag < 0x0400u ? 0u : mag == 0x7C00u ? 0x7BFFu : mag));
+}
+
+/// (Lapilli) An FP32 as FP16 bits, saturated to the finite range, a NaN kept a NaN: the clamp applies only to a value that is not a
+/// NaN (fminf/fmaxf would launder a NaN into a bound, and its sign with it). The shared assistant of the kernels that leave a value as
+/// FP16, as elementwise.cu's to_f16_sat_kernel leaves it.
+F16_HD inline uint16_t sat_f16(float v) {
+#if defined(__CUDACC__)
+    if (v == v) v = fminf(fmaxf(v, -65504.f), 65504.f);
+#else
+    if (v == v) v = std::fminf(std::fmaxf(v, -65504.f), 65504.f);
+#endif
+    return f16_from_f32(v);
 }
 
 /// Exact fp16 bits -> f32.  No rounding, no exceptions: every one of the 65,536 inputs maps to a value f32

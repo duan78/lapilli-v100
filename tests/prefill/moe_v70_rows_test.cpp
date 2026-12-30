@@ -7,6 +7,7 @@
 // A value may differ from SCALE times ggml's by the roundings fp16 makes: the scale, the min and the result, a 2^-11 part of
 // each, and half the step of fp16's subnormal numbers. An FP4 value is exact.
 #include "../../src/prefill/moe_v70_rows.cuh"
+#include "basalt/kernels/f16_bits.hpp"
 #include "mmq_random_blocks.hpp"
 
 #include <algorithm>
@@ -193,11 +194,42 @@ void check_instructions(std::mt19937& rng) {
     CHECK(rows::shift(0x11112222u, 0x33334444u, 16) == 0x44441111u && rows::shift(1, 2, 32) == 2 && rows::shift(1, 2, 0) == 1, "shift\n");
 }
 
+// sat_f16, the shared assistant of the V100 kernels that leave a value as FP16: a NaN stays a NaN (never laundered
+// into a bound by the clamp), a finite value past the range saturates at +-65504, and an in-range value is
+// f16_from_f32's bits unchanged.
+void check_sat_f16(std::mt19937& rng) {
+    using basalt::kernels::f16_from_f32;
+    using basalt::kernels::sat_f16;
+    const auto float_of = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
+    for (const uint32_t nan : {0x7fc00000u, 0xffc00000u, 0x7f800001u, 0xff800001u}) {
+        const uint16_t h = sat_f16(float_of(nan));
+        CHECK((h & 0x7C00u) == 0x7C00u && (h & 0x03FFu) != 0, "sat_f16 of %08x is %04x, not a NaN\n", nan, h);
+        CHECK((h & 0x8000u) == ((nan >> 16) & 0x8000u), "sat_f16 of %08x lost its sign (%04x)\n", nan, h);
+    }
+    CHECK(sat_f16(65550.f) == 0x7BFF && sat_f16(-65550.f) == 0xFBFF, "sat_f16 of +-65550: %04x %04x\n",
+          sat_f16(65550.f), sat_f16(-65550.f));
+    CHECK(sat_f16(65504.f) == 0x7BFF && sat_f16(-65504.f) == 0xFBFF, "sat_f16 of +-65504\n");
+    CHECK(sat_f16(65520.f) == 0x7BFF, "sat_f16 of 65520 is %04x, not the saturated 7bff\n", sat_f16(65520.f));
+    CHECK(sat_f16(INFINITY) == 0x7BFF && sat_f16(-INFINITY) == 0xFBFF, "sat_f16 of an inf is not +-65504\n");
+    for (unsigned h = 0; h < 65536; ++h) {   // every finite fp16 value, widened and back: the clamp is a no-op in range
+        const float f = basalt::kernels::f32_from_f16((uint16_t) h);
+        if (!std::isfinite(f)) continue;   // the infinities saturate, the NaNs stay NaNs: the checks above
+        CHECK(sat_f16(f) == (uint16_t) h, "sat_f16 of fp16 %04x is %04x\n", h, sat_f16(f));
+    }
+    for (int i = 0; i < 1000000; ++i) {   // random finite values in range: bit-identical to f16_from_f32
+        const uint32_t u = rng();
+        const float f = float_of(u);
+        if (!std::isfinite(f) || std::fabs(f) > 65504.f) continue;
+        CHECK(sat_f16(f) == f16_from_f32(f), "sat_f16 of %.9g is %04x, f16_from_f32 %04x\n", (double) f, sat_f16(f), f16_from_f32(f));
+    }
+}
+
 }  // namespace
 
 int main() {
     std::mt19937 rng(31);
     check_instructions(rng);
+    check_sat_f16(rng);
 #define V70_CHECK(T) check_format<T>(rng);
     V70_FORMATS(V70_CHECK)
 #undef V70_CHECK

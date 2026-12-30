@@ -12,6 +12,7 @@
 // pays its launch and its code.
 #include "gdn_prompt_v70.hpp"
 
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/mma884.cuh"
 #include "basalt/kernels/silu.cuh"
 #include "basalt/log.hpp"
@@ -442,7 +443,7 @@ __global__ void __launch_bounds__(S) gdn_v70_norm_kernel(const float* __restrict
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
     const float zv = z[at];
     const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
-    if (y16) y16[at] = __half_as_ushort(__float2half_rn(v));
+    if (y16) y16[at] = sat_f16(v);
     if (yn) yn[at] = v;
 }
 // the history after the chunk: its last three inputs (the older history where the chunk is shorter than 3)

@@ -179,7 +179,7 @@ __global__ void __launch_bounds__(TILE, 2) moe_v70_kernel(Args a) {
                     const float g = acc[i][j][e] * fg, u = acc[i + 2][j][e] * fu;
                     const float v = g / (1.0f + __expf(-g)) * u * HIDDEN;
                     s[(8 * (w + 4 * j) + cc + (e & 4) + (e & 1)) * 64 + 8 * (p + 4 * i) + cr + (e & 2)] =
-                        __float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f));
+                        __ushort_as_half(kernels::sat_f16(v));
                 }
         __syncthreads();
         uint16_t* out = static_cast<uint16_t*>(a.out) + (int64_t) h0 * a.out_cols + TILE / 2 * wt;

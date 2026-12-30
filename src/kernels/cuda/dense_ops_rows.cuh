@@ -4,6 +4,7 @@
 
 #include "dense_ops_common.cuh"
 
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 
@@ -49,12 +50,6 @@ __global__ void rms_norm_rows_bf16_kernel(const __nv_bfloat16* __restrict__ x, c
     const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = __bfloat162float(xr[c]) * inv * w[c];
 }
-// an FP32 as FP16 bits as elementwise.cu's to_f16_sat_kernel leaves it (a NaN stays a NaN)
-__device__ __forceinline__ uint32_t sat_f16(float v) {
-    if (v == v) v = fminf(fmaxf(v, -65504.f), 65504.f);
-    return f16_from_f32(v);
-}
-
 // rms_norm_rows_bf16_kernel's expressions, the rows left as FP16 (and, KEEP, as they were)
 template<bool KEEP>
 __global__ void rms_norm_rows_f16_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ w, uint16_t* __restrict__ h,
