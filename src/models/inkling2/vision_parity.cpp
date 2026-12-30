@@ -90,6 +90,7 @@ int main(int argc, char** argv) {
         else if (model.empty()) model = a;
         else images.push_back(a);
     }
+    if (argc < 2) return 77;   // as a ctest there is no pack or picture to check against: skip
     if (model.empty() || images.empty()) {
         std::fprintf(stderr, "usage: inkling2_vision_parity <model.basalt | mmproj.gguf> [--cpu] [--dump DIR] [--reps N] <image>...\n");
         return 2;
