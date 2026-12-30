@@ -3,7 +3,8 @@
 // width and into a wider output, Add, AddBf16), the scales (none, a tensor scale, a scale per row), one to three matrices,
 // windows of 1 to 20 rows, a launch whose shared memory holds fewer columns. Checked against double on the same int8 rows
 // (only the fp32 sums may differ), against double on the bf16 rows (within the int8 rounding of each 32 values), each row's bits
-// in a window of sixty-four against the same row alone, and each matrix's in a call of three against the matrix alone.
+// in a window of sixty-four against the same row alone, each matrix's in a call of three against the matrix alone, and
+// K=128 (four blocks against the chains) at both plans.
 //   q8_cols_window_test [--bench]   (the times at Gemma 4's shapes, against iq_mmvq's on the same values as Q8_0 blocks)
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -408,6 +409,37 @@ void calls_case(int64_t K, int T) {
     cudaFree(act);
 }
 
+// K below the chains' block count (128: four blocks against the few-rows plan's eight chains, four against the
+// many-rows plan's): the chains past the last block own no step, preload nothing and add only their zero to the
+// reduction. Rows below 2048, both plans, against double on the int8 rows.
+void small_k_case(int64_t rows, int64_t K, int T) {
+    const Q8Mat m = q8_mat(rows, K);
+    std::vector<float> x;
+    void* act = window_of(T, K, x);
+    float* d_y = dev(std::vector<float>((size_t) wg::kRows * (size_t) rows, -12345.f));
+    for (int plan : {1, 2}) {
+        wg::v70::force_plan(plan);
+        wg::Call c;
+        c.fmt = wg::Format::Q8Cols;
+        c.K = K;
+        c.m[0].w = m.d, c.m[0].rows = rows, c.m[0].y = d_y, c.m[0].ld_y = rows;
+        wg::gemm(c, act, T, ws, nullptr);
+        cudaDeviceSynchronize();
+        const std::string err = cudaGetErrorString(cudaGetLastError());
+        const std::string name = "Store " + std::to_string(rows) + " x" + std::to_string(K) + ", T=" + std::to_string(T) +
+                                 (plan == 1 ? ", many-rows plan" : ", few-rows plan");
+        expect(err == "no error", name + ": runs", 0);
+        const Window w = read_window(act, T, K);
+        const Ref r = ref_of(m, w);
+        check_rows(host(d_y, (size_t) wg::kRows * (size_t) rows), rows, r, T, rows,
+                   [](int64_t) { return 1.0; }, name);
+    }
+    wg::v70::force_plan(0);
+    cudaFree(d_y);
+    cudaFree(m.d);
+    cudaFree(act);
+}
+
 // the time of a call, warm, in a stream (us): this kernel by each plan and by its own; iq_mmvq on
 // Q8_0 blocks of the same shape (a launch a matrix, its epilogue not counted)
 void bench_case(const char* what, const std::vector<int64_t>& rows, int64_t K) {
@@ -514,6 +546,8 @@ int main(int argc, char** argv) {
     add_case(2816, 4096, 3, true);
     window_case(4096, E);
     window_case(333, 12288);
+    small_k_case(333, 128, 3);
+    small_k_case(1000, 128, 5);
     calls_case(E, 8);
     calls_case(2176, 3);
     std::printf("%s\n", fails ? "FAILED" : "all ok");

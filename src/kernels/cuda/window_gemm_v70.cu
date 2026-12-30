@@ -66,7 +66,7 @@ __global__ void __launch_bounds__(WARPS * 32) q8_cols_kernel(const Args a) {
     extern __shared__ __align__(16) char smem[];
     constexpr int kRowsPerWarp = 32 / CH;
     const int tid = (int) threadIdx.x, lane = tid & 31, ch = lane & (CH - 1), bx = (int) blockIdx.x;
-    const int K = a.K, nb = K / 32, steps = (nb + CH - 1) / CH, mine = (nb - 1 - ch) / CH + 1;   // the chain's blocks
+    const int K = a.K, nb = K / 32, steps = (nb + CH - 1) / CH, mine = ch < nb ? (nb - 1 - ch) / CH + 1 : 0;   // the chain's blocks
     int4* const xs = reinterpret_cast<int4*>(smem);                                      // [steps][NC][CH chains] 32 codes
     float* const xd = reinterpret_cast<float*>(smem + (size_t) NC * steps * CH * 32);    // [steps][NC][CH chains]
     const int s = bx < a.seg[0].end ? 0 : bx < a.seg[1].end ? 1 : 2;
@@ -80,12 +80,14 @@ __global__ void __launch_bounds__(WARPS * 32) q8_cols_kernel(const Args a) {
     const size_t sstep = (size_t) CH * ld_sc;
     int4 q0[kAhead], q1[kAhead];
     __half qd[kAhead];
+    if (mine > 0) {   // a chain past the last block owns no step: `mine - 1` would be -1, and its loads out of the row
 #pragma unroll
-    for (int j = 0; j < kAhead; ++j) {
-        const int tj = min(j, mine - 1);
-        q0[j] = basalt::volta::ldg_weight(wc + 2 * CH * tj);
-        q1[j] = basalt::volta::ldg_weight(wc + 2 * CH * tj + 1);
-        qd[j] = __ldg(ws + sstep * tj);
+        for (int j = 0; j < kAhead; ++j) {
+            const int tj = min(j, mine - 1);
+            q0[j] = basalt::volta::ldg_weight(wc + 2 * CH * tj);
+            q1[j] = basalt::volta::ldg_weight(wc + 2 * CH * tj + 1);
+            qd[j] = __ldg(ws + sstep * tj);
+        }
     }
     {   // the activations: 8 values of a K block a lane, four lanes a block, four blocks' loads at a time.  d = the largest / 127,
         // codes rounded to nearest (in the low bits of the value plus 1.5 2^23)
@@ -216,7 +218,7 @@ void gemm(const Call& c, const void* act, int T, void* stream) {
     const cudaStream_t st = (cudaStream_t) stream;
     if (c.n < 1 || c.n > kMaxMatrices) refuse("matrices", c);
     if (c.epi == Epilogue::SwiGLU || c.act_out) refuse("a SwiGLU product", c);
-    if (c.K % kQ8ColsK != 0 || c.K > (1 << 20)) refuse("K is not a multiple of 128", c);
+    if (c.K <= 0 || c.K % kQ8ColsK != 0 || c.K > (1 << 20)) refuse("K is not a multiple of 128", c);
     if (((uintptr_t) act & 15) != 0) refuse("unaligned activations", c);
     const int K = (int) c.K;
     Args a{};
