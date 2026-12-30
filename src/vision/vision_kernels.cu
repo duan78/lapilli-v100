@@ -2,6 +2,8 @@
 #include "vision_kernels.cuh"
 
 #include <cstdint>
+#include <cstring>
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/volta_compat.cuh"
 
 namespace basalt::vision {
@@ -13,6 +15,29 @@ constexpr int BQ = 64, BK = 64;
 
 __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * (1.0f + 0.044715f * x * x)));
+}
+
+// The 16-bit rows of the next product: saturating fp16 bits on a V100 (F16), the bf16 rounding elsewhere.  The
+// kernels keep the `__nv_bfloat16*` buffer type and store through uint16_t bits, so one buffer serves both.
+template <bool F16>
+__device__ __forceinline__ uint16_t to_row(float v) {
+    if constexpr (F16) return basalt::kernels::f16_row(v);
+    __nv_bfloat16 t = __float2bfloat16_rn(v);
+    uint16_t b;
+    std::memcpy(&b, &t, 2);
+    return b;
+}
+// A q, k or v value: the same choice, as a `__half` (saturating in fp16 mode).
+template <bool F16>
+__device__ __forceinline__ __half to_half_row(float v) {
+    return __ushort_as_half(F16 ? basalt::kernels::f16_row(v) : __half_as_ushort(__float2half_rn(v)));
+}
+// A round trip through the working 16-bit format, for the patch rows' definitional roundings (the reference's
+// bf16 pixels, or their fp16 image on a V100).
+template <bool F16>
+__device__ __forceinline__ float round_16(float v) {
+    if constexpr (F16) return basalt::kernels::f32_from_f16(basalt::kernels::f16_row(v));
+    return __bfloat162float(__float2bfloat16_rn(v));
 }
 
 // bilinear source taps along one axis of the 48-entry table, align-corners
@@ -68,8 +93,8 @@ __global__ void rope_table_k(float* tab, int n, int gx) {
     }
 }
 
-// one warp a row: W / 32 values a lane; bf16 out, or fp32 back into x
-template <int W, bool InPlace>
+// one warp a row: W / 32 values a lane; 16-bit out (bf16, or saturating fp16 in F16 mode), or fp32 back into x
+template <int W, bool InPlace, bool F16 = false>
 __global__ void layernorm_k(float* x, const float* w, const float* b, __nv_bfloat16* y, int n, float eps) {
     constexpr int V = W / 32;
     const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
@@ -93,11 +118,12 @@ __global__ void layernorm_k(float* x, const float* w, const float* b, __nv_bfloa
         const int c = i * 32 + lane;
         const float r = (v[i] - mean) * inv * w[c] + b[c];
         if constexpr (InPlace) xr[c] = r;
-        else y[(size_t) row * W + c] = __float2bfloat16_rn(r);
+        else reinterpret_cast<uint16_t*>(y)[(size_t) row * W + c] = to_row<F16>(r);
     }
 }
 
 // one block a token: the 16 x 2 x 36 rotary pairs of q and k, then v
+template <bool F16 = false>
 __global__ void qkv_epilogue_k(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n) {
     const int t = blockIdx.x;
     const float* r = g + (size_t) t * 3 * E;
@@ -107,12 +133,12 @@ __global__ void qkv_epilogue_k(const float* g, const float* bias, const float* r
         const float a = r[base + j] + bias[base + j], b = r[base + j + 36] + bias[base + j + 36];
         const float c = rope[((size_t) t * 36 + j) * 2], s = rope[((size_t) t * 36 + j) * 2 + 1];
         __half* dst = (part == 0 ? q : k) + ((size_t) hd * n + t) * DP;
-        dst[j] = __float2half_rn(a * c - b * s);
-        dst[j + 36] = __float2half_rn(a * s + b * c);
+        dst[j] = to_half_row<F16>(a * c - b * s);
+        dst[j + 36] = to_half_row<F16>(a * s + b * c);
     }
     for (int i = threadIdx.x; i < H * D; i += blockDim.x) {
         const int hd = i / D, d = i % D;
-        v[((size_t) hd * n + t) * DP + d] = __float2half_rn(r[2 * E + i] + bias[2 * E + i]);
+        v[((size_t) hd * n + t) * DP + d] = to_half_row<F16>(r[2 * E + i] + bias[2 * E + i]);
     }
 }
 
@@ -127,7 +153,7 @@ __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
 
 // Flash attention, one head and 64 queries a block (4 warps, 16 query rows each), the queries [q_begin, q_end) over all n
 // keys.  QK^T over the HDP (zero-padded) columns in HDP / 16 k-steps; P.V over the HD real columns in HD / 8 n-tiles.
-template <int HD, int HDP>
+template <int HD, int HDP, bool F16 = false>
 __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
                                                     const __half* __restrict__ V, __nv_bfloat16* __restrict__ O, int n,
                                                     int q_begin, int q_end, float scale_log2) {
@@ -241,8 +267,26 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
 #pragma unroll
     for (int dt = 0; dt < NT; ++dt) {
         const int col = h * HD + dt * 8 + tg * 2;
-        if (ra < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (ra - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][0] * i0, o[dt][1] * i0);
-        if (rb < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (rb - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][2] * i1, o[dt][3] * i1);
+        if (ra < q_end) {
+            if constexpr (F16) {
+                uint16_t* o16 = reinterpret_cast<uint16_t*>(&O[(size_t) (ra - q_begin) * OW + col]);
+                o16[0] = to_row<F16>(o[dt][0] * i0);
+                o16[1] = to_row<F16>(o[dt][1] * i0);
+            } else {
+                *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (ra - q_begin) * OW + col]) =
+                    __floats2bfloat162_rn(o[dt][0] * i0, o[dt][1] * i0);
+            }
+        }
+        if (rb < q_end) {
+            if constexpr (F16) {
+                uint16_t* o16 = reinterpret_cast<uint16_t*>(&O[(size_t) (rb - q_begin) * OW + col]);
+                o16[0] = to_row<F16>(o[dt][2] * i1);
+                o16[1] = to_row<F16>(o[dt][3] * i1);
+            } else {
+                *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (rb - q_begin) * OW + col]) =
+                    __floats2bfloat162_rn(o[dt][2] * i1, o[dt][3] * i1);
+            }
+        }
     }
 }
 
@@ -250,9 +294,10 @@ __global__ void bias_residual_k(float* x, const float* g, const float* bias, siz
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) x[i] += g[i] + bias[i % cols];
 }
+template <bool F16 = false>
 __global__ void bias_gelu_k(const float* g, const float* bias, __nv_bfloat16* y, size_t total, int cols) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < total) y[i] = __float2bfloat16_rn(gelu_tanh(g[i] + bias[i % cols]));
+    if (i < total) reinterpret_cast<uint16_t*>(y)[i] = to_row<F16>(gelu_tanh(g[i] + bias[i % cols]));
 }
 __global__ void bias_copy_k(const float* g, const float* bias, float* y, size_t total, int cols) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -289,19 +334,21 @@ __global__ void embed_finish_interp_k(float* x, const float* bias, const float* 
 }
 
 // the split of the plain qkv product (no rotation): bias, then the fp16 head-major q, k, v
+template <bool F16 = false>
 __global__ void qkv_plain_k(const float* g, const float* bias, __half* q, __half* k, __half* v, int n) {
     const int t = blockIdx.x;
     const float* r = g + (size_t) t * 3 * E;
     for (int i = threadIdx.x; i < H * D; i += blockDim.x) {
         const int hd = i / D, d = i % D;
         const size_t o = ((size_t) hd * n + t) * DP + d;
-        q[o] = __float2half_rn(r[i] + bias[i]);
-        k[o] = __float2half_rn(r[E + i] + bias[E + i]);
-        v[o] = __float2half_rn(r[2 * E + i] + bias[2 * E + i]);
+        q[o] = to_half_row<F16>(r[i] + bias[i]);
+        k[o] = to_half_row<F16>(r[E + i] + bias[E + i]);
+        v[o] = to_half_row<F16>(r[2 * E + i] + bias[2 * E + i]);
     }
 }
 
-// one warp a row: y = x / sqrt(mean(x^2) + eps) * w, as bf16
+// one warp a row: y = x / sqrt(mean(x^2) + eps) * w, 16-bit
+template <bool F16 = false>
 __global__ void rmsnorm_k(const float* x, const float* w, __nv_bfloat16* y, int n, float eps) {
     const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (row >= n) return;
@@ -316,13 +363,14 @@ __global__ void rmsnorm_k(const float* x, const float* w, __nv_bfloat16* y, int 
 #pragma unroll
     for (int i = 0; i < 36; ++i) {
         const int c = i * 32 + lane;
-        y[(size_t) row * E + c] = __float2bfloat16_rn(v[i] * inv * w[c]);
+        reinterpret_cast<uint16_t*>(y)[(size_t) row * E + c] = to_row<F16>(v[i] * inv * w[c]);
     }
 }
 
+template <bool F16 = false>
 __global__ void bias_gelu_erf_k(const float* g, const float* bias, __nv_bfloat16* y, size_t total, int cols) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < total) y[i] = __float2bfloat16_rn(gelu_erf(g[i] + bias[i % cols]));
+    if (i < total) reinterpret_cast<uint16_t*>(y)[i] = to_row<F16>(gelu_erf(g[i] + bias[i % cols]));
 }
 
 // m merged rows g[m][cols] + bias as lines of `ow` rows, each followed by the newline row: y[m + m / ow][cols]
@@ -339,19 +387,20 @@ __global__ void bias_copy_lines_k(const float* g, const float* bias, const float
 constexpr int CE = 1024, CD = 64, CPAIRS = 32;   // its width, head width and rotated pairs a head
 
 // One block a patch row: the 3 x patch x patch values (channel, row, column) of patch r0 + blockIdx.x (merge order), from the
-// picture at the canvas' top left, -1 past it, normalised and rounded to bf16 as the reference makes its pixels (PixelNorm;
-// no contracted multiply-add, so the roundings are the host's).
+// picture at the canvas' top left, -1 past it, normalised and rounded as the reference makes its pixels (PixelNorm; no
+// contracted multiply-add, so the roundings are the host's: bf16, or their fp16 image in F16 mode).
+template <bool F16 = false>
 __global__ void patch_rows_k(const uint8_t* rgb, int w, int h, int gx, int patch, PixelNorm nm, __nv_bfloat16* rows, int r0) {
     const int t = r0 + blockIdx.x, pp = patch * patch, vals = 3 * pp;
     int py, px;
     patch_pos(t, gx, py, px);
-    __nv_bfloat16* dst = rows + (size_t) blockIdx.x * vals;
+    uint16_t* dst = reinterpret_cast<uint16_t*>(rows) + (size_t) blockIdx.x * vals;
     for (int j = threadIdx.x; j < vals; j += blockDim.x) {
         const int c = j / pp, rem = j % pp, X = px * patch + rem % patch, Y = py * patch + rem / patch;
         const float v = X < w && Y < h ? (float) rgb[((size_t) Y * w + X) * 3 + c] : -1.0f;
-        const float x = __bfloat162float(__float2bfloat16_rn(__fdiv_rn(__fsub_rn(__fdiv_rn(v, 255.0f), nm.clip_mean[c]), nm.clip_std[c])));
-        const float sd = __bfloat162float(__float2bfloat16_rn(nm.clip_std[c])), mn = __bfloat162float(__float2bfloat16_rn(nm.clip_mean[c]));
-        dst[j] = __float2bfloat16_rn(__fdiv_rn(__fsub_rn(__fadd_rn(__fmul_rn(x, sd), mn), nm.mean[c]), nm.std[c]));
+        const float x = round_16<F16>(__fdiv_rn(__fsub_rn(__fdiv_rn(v, 255.0f), nm.clip_mean[c]), nm.clip_std[c]));
+        const float sd = round_16<F16>(nm.clip_std[c]), mn = round_16<F16>(nm.clip_mean[c]);
+        dst[j] = to_row<F16>(__fdiv_rn(__fsub_rn(__fadd_rn(__fmul_rn(x, sd), mn), nm.mean[c]), nm.std[c]));
     }
 }
 
@@ -403,6 +452,7 @@ __global__ void rope_axial_k(float* tab, int n, int gx) {
 }
 
 // one block a row: the 16 x 2 x 32 interleaved pairs of q and k, then v
+template <bool F16 = false>
 __global__ void qkv_axial_k(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n, int r0) {
     const int t = r0 + blockIdx.x;
     const float* r = g + (size_t) blockIdx.x * 3 * CE;
@@ -412,12 +462,12 @@ __global__ void qkv_axial_k(const float* g, const float* bias, const float* rope
         const float a = r[base] + bias[base], b = r[base + 1] + bias[base + 1];
         const float c = rope[((size_t) t * CPAIRS + j) * 2], s = rope[((size_t) t * CPAIRS + j) * 2 + 1];
         __half* dst = (part == 0 ? q : k) + ((size_t) hd * n + t) * CD;
-        dst[2 * j] = __float2half_rn(a * c - b * s);
-        dst[2 * j + 1] = __float2half_rn(b * c + a * s);
+        dst[2 * j] = to_half_row<F16>(a * c - b * s);
+        dst[2 * j + 1] = to_half_row<F16>(b * c + a * s);
     }
     for (int i = threadIdx.x; i < H * CD; i += blockDim.x) {
         const int hd = i / CD, d = i % CD;
-        v[((size_t) hd * n + t) * CD + d] = __float2half_rn(r[2 * CE + i] + bias[2 * CE + i]);
+        v[((size_t) hd * n + t) * CD + d] = to_half_row<F16>(r[2 * CE + i] + bias[2 * CE + i]);
     }
 }
 
@@ -428,9 +478,10 @@ __global__ void bias_scale_residual_k(float* x, const float* g, const float* bia
     x[i] += scale[c] * (g[i] + bias[c]);
 }
 
-__global__ void to_bf16_k(const float* x, __nv_bfloat16* y, size_t count) {
+template <bool F16 = false>
+__global__ void to_16_k(const float* x, __nv_bfloat16* y, size_t count) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) y[i] = __float2bfloat16_rn(x[i]);
+    if (i < count) reinterpret_cast<uint16_t*>(y)[i] = to_row<F16>(x[i]);
 }
 
 // ---- the pooled tower -------------------------------------------------------------------------------------------------
@@ -451,16 +502,17 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 // one block a patch row: its 3 x 16 x 16 values (channel, row, column), no contracted multiply-add (the reference's roundings)
+template <bool F16 = false>
 __global__ void pool_patch_rows_k(const uint8_t* rgb, int w, int gx, int k, __nv_bfloat16* rows) {
     constexpr int P = 16, PP = P * P;
     const int t = blockIdx.x;
     int py, px;
     pool_pos(t, gx, k, py, px);
-    __nv_bfloat16* dst = rows + (size_t) t * 3 * PP;
+    uint16_t* dst = reinterpret_cast<uint16_t*>(rows) + (size_t) t * 3 * PP;
     for (int j = threadIdx.x; j < 3 * PP; j += blockDim.x) {
         const int c = j / PP, rem = j % PP, X = px * P + rem % P, Y = py * P + rem / P;
         const float v = (float) rgb[((size_t) Y * w + X) * 3 + c];
-        dst[j] = __float2bfloat16_rn(__fmul_rn(2.0f, __fsub_rn(__fmul_rn(v, 1.0f / 255.0f), 0.5f)));
+        dst[j] = to_row<F16>(__fmul_rn(2.0f, __fsub_rn(__fmul_rn(v, 1.0f / 255.0f), 0.5f)));
     }
 }
 
@@ -489,6 +541,7 @@ __global__ void rope_pool_k(float* tab, int n, int gx, int k, float theta) {
 }
 
 // one block a row, a warp a (part, head) of the 48: the head's RMS over its 72 values, then q and k turned pair by pair
+template <bool F16 = false>
 __global__ void qkv_normed_k(const float* g, const float* qn, const float* kn, const float* rope, __half* q, __half* k, __half* v,
                              int n, float eps) {
     __shared__ float hv[8][D];
@@ -504,7 +557,7 @@ __global__ void qkv_normed_k(const float* g, const float* qn, const float* kn, c
         const float* w = part == 0 ? qn : kn;
         __half* dst = (part == 0 ? q : part == 1 ? k : v) + ((size_t) hd * n + t) * DP;
         if (part == 2) {
-            for (int d = lane; d < D; d += 32) dst[d] = __float2half_rn(src[d] * inv);
+            for (int d = lane; d < D; d += 32) dst[d] = to_half_row<F16>(src[d] * inv);
             continue;
         }
         for (int d = lane; d < D; d += 32) hv[warp][d] = src[d] * inv * w[d];
@@ -513,7 +566,7 @@ __global__ void qkv_normed_k(const float* g, const float* qn, const float* kn, c
             const int half = d / PPAIRS, i = d % PPAIRS, j = half * PHALF + i % PHALF;   // the pair's table entry
             const float c = tr[2 * j], s = tr[2 * j + 1];
             const float a = hv[warp][d], b = hv[warp][i < PHALF ? d + PHALF : d - PHALF];
-            dst[d] = __float2half_rn(i < PHALF ? a * c - b * s : a * c + b * s);
+            dst[d] = to_half_row<F16>(i < PHALF ? a * c - b * s : a * c + b * s);
         }
         __syncwarp();
     }
@@ -533,16 +586,18 @@ __global__ void norm_residual_k(float* x, const float* g, const float* w, int n,
     for (int i = 0; i < 36; ++i) xr[i * 32 + lane] += v[i] * inv * w[i * 32 + lane];
 }
 
+template <bool F16 = false>
 __global__ void gelu_gate_k(const float* g, __nv_bfloat16* y, size_t total, int f) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const size_t t = i / f;
     const int c = (int) (i - t * f);
     const float* r = g + t * 2 * f;
-    y[i] = __float2bfloat16_rn(gelu_tanh(r[c]) * r[f + c]);
+    reinterpret_cast<uint16_t*>(y)[i] = to_row<F16>(gelu_tanh(r[c]) * r[f + c]);
 }
 
 // one warp a pooled row: the k^2 patch rows summed in order, the mean scaled, standardised and RMS-normed
+template <bool F16 = false>
 __global__ void pool_finish_k(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k, float eps) {
     const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (row >= m) return;
@@ -560,7 +615,8 @@ __global__ void pool_finish_k(const float* x, const float* bias, const float* sc
     }
     const float inv = 1.0f / sqrtf(warp_sum(q) / E + eps);
 #pragma unroll
-    for (int i = 0; i < 36; ++i) y[(size_t) row * E + i * 32 + lane] = __float2bfloat16_rn(v[i] * inv);
+    for (int i = 0; i < 36; ++i)
+        reinterpret_cast<uint16_t*>(y)[(size_t) row * E + i * 32 + lane] = to_row<F16>(v[i] * inv);
 }
 
 inline unsigned blocks(size_t total, int per) { return (unsigned) ((total + per - 1) / per); }
@@ -572,26 +628,38 @@ void launch_embed_finish(float* x, const float* bias, const float* pos_table, in
 }
 void launch_rope_table(float* tab, int n, int gx, cudaStream_t s) { rope_table_k<<<blocks(n, 128), 128, 0, s>>>(tab, n, gx); }
 void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloat16* y, int n, int cols, float eps,
-                      cudaStream_t s) {
+                      cudaStream_t s, bool f16) {
     float* xm = const_cast<float*>(x);   // read only: the in-place form is the other instance
-    if (cols == 1024) layernorm_k<1024, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
-    else layernorm_k<E, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
+    if (cols == 1024) {
+        if (f16) layernorm_k<1024, false, true><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
+        else layernorm_k<1024, false, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
+    } else {
+        if (f16) layernorm_k<E, false, true><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
+        else layernorm_k<E, false, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
+    }
 }
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
-                         cudaStream_t s) {
-    qkv_epilogue_k<<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
+                         cudaStream_t s, bool f16) {
+    if (f16) qkv_epilogue_k<true><<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
+    else qkv_epilogue_k<false><<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
 }
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
-                      int head_dim, float scale_log2, cudaStream_t s) {
+                      int head_dim, float scale_log2, cudaStream_t s, bool f16) {
     const dim3 grid(blocks((size_t) (q_end - q_begin), BQ), H);
-    if (head_dim == 64) attention_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
-    else attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    if (head_dim == 64) {
+        if (f16) attention_k<64, 64, true><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+        else attention_k<64, 64, false><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    } else {
+        if (f16) attention_k<D, DP, true><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+        else attention_k<D, DP, false><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+    }
 }
 void launch_bias_residual(float* x, const float* g, const float* bias, int n, int cols, cudaStream_t s) {
     bias_residual_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(x, g, bias, (size_t) n * cols, cols);
 }
-void launch_bias_gelu(const float* g, const float* bias, __nv_bfloat16* y, int n, int cols, cudaStream_t s) {
-    bias_gelu_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
+void launch_bias_gelu(const float* g, const float* bias, __nv_bfloat16* y, int n, int cols, cudaStream_t s, bool f16) {
+    if (f16) bias_gelu_k<true><<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
+    else bias_gelu_k<false><<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
 }
 void launch_bias_copy(const float* g, const float* bias, float* y, int n, int cols, cudaStream_t s) {
     bias_copy_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
@@ -603,14 +671,17 @@ void launch_embed_finish_interp(float* x, const float* bias, const float* pos_ta
                 isy = gy == table_edge ? 0.0f : (float) (1.0 / (((double) gy + 0.1) / table_edge));
     embed_finish_interp_k<<<n, 128, 0, s>>>(x, bias, pos_table, gx, table_edge, isx, isy);
 }
-void launch_qkv_plain(const float* g, const float* bias, __half* q, __half* k, __half* v, int n, cudaStream_t s) {
-    qkv_plain_k<<<n, 256, 0, s>>>(g, bias, q, k, v, n);
+void launch_qkv_plain(const float* g, const float* bias, __half* q, __half* k, __half* v, int n, cudaStream_t s, bool f16) {
+    if (f16) qkv_plain_k<true><<<n, 256, 0, s>>>(g, bias, q, k, v, n);
+    else qkv_plain_k<false><<<n, 256, 0, s>>>(g, bias, q, k, v, n);
 }
-void launch_rmsnorm(const float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s) {
-    rmsnorm_k<<<blocks(n, 4), 128, 0, s>>>(x, w, y, n, eps);
+void launch_rmsnorm(const float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s, bool f16) {
+    if (f16) rmsnorm_k<true><<<blocks(n, 4), 128, 0, s>>>(x, w, y, n, eps);
+    else rmsnorm_k<false><<<blocks(n, 4), 128, 0, s>>>(x, w, y, n, eps);
 }
-void launch_bias_gelu_erf(const float* g, const float* bias, __nv_bfloat16* y, int n, int cols, cudaStream_t s) {
-    bias_gelu_erf_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
+void launch_bias_gelu_erf(const float* g, const float* bias, __nv_bfloat16* y, int n, int cols, cudaStream_t s, bool f16) {
+    if (f16) bias_gelu_erf_k<true><<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
+    else bias_gelu_erf_k<false><<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
 }
 void launch_bias_copy_lines(const float* g, const float* bias, const float* newline, float* y, int m, int cols, int ow,
                             cudaStream_t s) {
@@ -620,8 +691,11 @@ void launch_bias_copy_lines(const float* g, const float* bias, const float* newl
 
 
 void launch_patch_rows(const uint8_t* rgb, int w, int h, int gx, int patch, PixelNorm norm, __nv_bfloat16* rows, int r0,
-                       int count, cudaStream_t s) {
-    if (count > 0) patch_rows_k<<<count, 256, 0, s>>>(rgb, w, h, gx, patch, norm, rows, r0);
+                       int count, cudaStream_t s, bool f16) {
+    if (count > 0) {
+        if (f16) patch_rows_k<true><<<count, 256, 0, s>>>(rgb, w, h, gx, patch, norm, rows, r0);
+        else patch_rows_k<false><<<count, 256, 0, s>>>(rgb, w, h, gx, patch, norm, rows, r0);
+    }
 }
 void launch_embed_cls(float* x, const float* cls, const float* pos_table, int gx, int gy, int edge, int cols, cudaStream_t s) {
     embed_cls_k<<<gx * gy + 1, 256, 0, s>>>(x, cls, pos_table, gx, gy, edge, cols);
@@ -631,18 +705,27 @@ void launch_layernorm_inplace(float* x, const float* w, const float* b, int n, f
 }
 void launch_rope_axial(float* tab, int n, int gx, cudaStream_t s) { rope_axial_k<<<blocks(n, 128), 128, 0, s>>>(tab, n, gx); }
 void launch_qkv_axial(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n, int r0,
-                      int count, cudaStream_t s) {
-    if (count > 0) qkv_axial_k<<<count, 256, 0, s>>>(g, bias, rope, q, k, v, n, r0);
+                      int count, cudaStream_t s, bool f16) {
+    if (count > 0) {
+        if (f16) qkv_axial_k<true><<<count, 256, 0, s>>>(g, bias, rope, q, k, v, n, r0);
+        else qkv_axial_k<false><<<count, 256, 0, s>>>(g, bias, rope, q, k, v, n, r0);
+    }
 }
 void launch_bias_scale_residual(float* x, const float* g, const float* bias, const float* scale, int n, int cols, cudaStream_t s) {
     bias_scale_residual_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(x, g, bias, scale, (size_t) n * cols, cols);
 }
-void launch_to_bf16(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t s) {
-    if (count > 0) to_bf16_k<<<blocks(count, 256), 256, 0, s>>>(x, y, count);
+void launch_to_16(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t s, bool f16) {
+    if (count > 0) {
+        if (f16) to_16_k<true><<<blocks(count, 256), 256, 0, s>>>(x, y, count);
+        else to_16_k<false><<<blocks(count, 256), 256, 0, s>>>(x, y, count);
+    }
 }
 
-void launch_pool_patch_rows(const uint8_t* rgb, int w, int gx, int k, __nv_bfloat16* rows, int n, cudaStream_t s) {
-    if (n > 0) pool_patch_rows_k<<<n, 256, 0, s>>>(rgb, w, gx, k, rows);
+void launch_pool_patch_rows(const uint8_t* rgb, int w, int gx, int k, __nv_bfloat16* rows, int n, cudaStream_t s, bool f16) {
+    if (n > 0) {
+        if (f16) pool_patch_rows_k<true><<<n, 256, 0, s>>>(rgb, w, gx, k, rows);
+        else pool_patch_rows_k<false><<<n, 256, 0, s>>>(rgb, w, gx, k, rows);
+    }
 }
 void launch_pool_embed(float* x, const float* tables, int n, int gx, int k, int size, cudaStream_t s) {
     if (n > 0) pool_embed_k<<<n, 128, 0, s>>>(x, tables, gx, k, size);
@@ -651,18 +734,27 @@ void launch_rope_pool(float* tab, int n, int gx, int k, float theta, cudaStream_
     if (n > 0) rope_pool_k<<<blocks(n, 128), 128, 0, s>>>(tab, n, gx, k, theta);
 }
 void launch_qkv_normed(const float* g, const float* q_norm, const float* k_norm, const float* rope, __half* q, __half* k,
-                       __half* v, int n, float eps, cudaStream_t s) {
-    if (n > 0) qkv_normed_k<<<n, 256, 0, s>>>(g, q_norm, k_norm, rope, q, k, v, n, eps);
+                       __half* v, int n, float eps, cudaStream_t s, bool f16) {
+    if (n > 0) {
+        if (f16) qkv_normed_k<true><<<n, 256, 0, s>>>(g, q_norm, k_norm, rope, q, k, v, n, eps);
+        else qkv_normed_k<false><<<n, 256, 0, s>>>(g, q_norm, k_norm, rope, q, k, v, n, eps);
+    }
 }
 void launch_norm_residual(float* x, const float* g, const float* w, int n, float eps, cudaStream_t s) {
     if (n > 0) norm_residual_k<<<blocks(n, 4), 128, 0, s>>>(x, g, w, n, eps);
 }
-void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream_t s) {
-    if (n > 0) gelu_gate_k<<<blocks((size_t) n * f, 256), 256, 0, s>>>(g, y, (size_t) n * f, f);
+void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream_t s, bool f16) {
+    if (n > 0) {
+        if (f16) gelu_gate_k<true><<<blocks((size_t) n * f, 256), 256, 0, s>>>(g, y, (size_t) n * f, f);
+        else gelu_gate_k<false><<<blocks((size_t) n * f, 256), 256, 0, s>>>(g, y, (size_t) n * f, f);
+    }
 }
 void launch_pool_finish(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k, float eps,
-                        cudaStream_t s) {
-    if (m > 0) pool_finish_k<<<blocks(m, 4), 128, 0, s>>>(x, bias, scale, y, m, k, eps);
+                        cudaStream_t s, bool f16) {
+    if (m > 0) {
+        if (f16) pool_finish_k<true><<<blocks(m, 4), 128, 0, s>>>(x, bias, scale, y, m, k, eps);
+        else pool_finish_k<false><<<blocks(m, 4), 128, 0, s>>>(x, bias, scale, y, m, k, eps);
+    }
 }
 
 }  // namespace basalt::vision

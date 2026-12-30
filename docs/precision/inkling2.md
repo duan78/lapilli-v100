@@ -33,7 +33,14 @@ converter.
 | Norms, attention-residual queries, router, biases, convolution taps, relative tables, clip scales | F32 | as stored |
 | Loop controllers | BF16 | as stored |
 | Vision encoder and projector | BF16 | as stored |
-| DSpark drafter | BF16 in the file; projections rounded to Q8_0 as they load; its full layer's K/V fp16, int8 with `--kv int8` (the target's int8 quantization rule, its own dense layout), its window layers' rings fp16 | drafting only; the target verifies every token. Its cache size feeds the expert placement ([Drafting](#drafting)) |
+| DSpark drafter | BF16 in the file; projections rounded to Q8_0 as they load; its full layer's K/V fp16, int8 with `--kv int8` (the target's int8 quantization rule, its own dense layout), its window layers' rings fp16 | drafting only; the target verifies every token. Its cache size feeds the expert placement ([Drafting](#drafting))
+
+(Lapilli) On a V100 the shared image encoder runs the class-token vision tower in FP16: the staged BF16 matrices become
+FP16 bits in the weight image, the activation producers write saturating FP16, and the products take the fp16 tensor-core
+path (the `image_f16_v70` knob, the same one as the mistral5 vision path). The file's stored formats do not change. The
+quality of the FP16 path against the BF16 path (KLD, top-1, PPL ratio) is not measured yet — no model is available on this
+machine; the parity gates that bound it are the `vision_cuda_parity kernels` checks (every producer in both formats
+against a double reference, the products against a double reference built from each path's own inputs).
 
 The release marks NVFP4 activation quantization as required (its own serving runs W4A4); transformers and llama.cpp run
 dequantized weights, and so does the reference.

@@ -23,7 +23,9 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "vision_kernels.cuh"
 
@@ -35,6 +37,10 @@ constexpr int E = 1152, F = 4304, LAYERS = 2, S = 64, PROJ = 256, P = 16, H = 16
 constexpr float kEps = 1e-6f, kTheta = 100.f;
 int g_fail = 0;
 std::mt19937 rng(29);
+
+// The encoder runs in fp16 on a V100 (its `image_f16_v70` decision), where its patch rows round finer than the CPU
+// reference's bf16 ones: the embed tap then differs by the rounding difference itself (~1e-3), not by an error.
+bool encoder_fp16() { return basalt::volta::card() && basalt::core::exp_flag("image_f16_v70", 1) != 0; }
 
 void verdict(const std::string& what, double got, double gate, bool less = true) {
     const bool ok = less ? got <= gate : got >= gate;
@@ -495,7 +501,7 @@ void check_encoder(const basalt::core::FileRange& fr, int w, int h) {
     for (const auto& kv : c) {
         const std::vector<float>& got = kv.first == "out" ? od : d[kv.first];
         if (got.size() != kv.second.size()) { verdict(kv.first + tag + " (size)", (double) got.size(), (double) kv.second.size()); continue; }
-        const double gate = kv.first == "embed" ? 1e-5 : 3e-2;
+        const double gate = kv.first == "embed" ? (encoder_fp16() ? 5e-3 : 1e-5) : 3e-2;
         verdict(kv.first + ", GPU against the host" + tag, rel_l2(got.data(), kv.second.data(), got.size()), gate);
     }
 }
