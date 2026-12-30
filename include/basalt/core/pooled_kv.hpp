@@ -82,7 +82,10 @@ public:
     /// `keep_free` device bytes free. False with nothing counted when the pool is short (`refused`) or a map failed (`err`).
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free = 0);
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
-    void trim(int64_t positions, SharedKvPool& shared);
+    /// True when it unmapped pages: a graph captured over the caches is stale then, and must go. False when
+    /// nothing was given back (already backing no more than `positions`, or every array unusable or plain):
+    /// the addresses stay mapped and the graphs over them still hold.
+    bool trim(int64_t positions, SharedKvPool& shared);
     bool empty() const { return arrays_.empty(); }
     int64_t backed() const { return backed_; }
     /// The device bytes the caches map now.

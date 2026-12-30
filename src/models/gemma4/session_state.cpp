@@ -140,11 +140,16 @@ model::Result Session::kv_back(int64_t positions) {
     return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
 }
 
-// a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
+// a slot that holds nothing gives back its rings and logits, and its window graphs when the trim unmapped pages:
+// a graph captured over a cache is stale once its pages go, and still holds while they stay mapped
 void Session::kv_trim(int64_t positions) {
     if (pooled_.empty()) return;
-    if (positions <= 0) {
-        cudaStreamSynchronize(stream_);
+    if (positions > 0) {
+        pooled_.trim(positions, m_.kv_pool());
+        return;
+    }
+    cudaStreamSynchronize(stream_);
+    if (pooled_.trim(positions, m_.kv_pool())) {
         graphs_.clear();
         direct_.clear();
         graphs_mask_ = 0;
@@ -152,7 +157,6 @@ void Session::kv_trim(int64_t positions) {
         ds_.direct.clear();
         graph_pause_.reset();
     }
-    pooled_.trim(positions, m_.kv_pool());
 }
 
 std::string Session::kv_pool_line() const {
