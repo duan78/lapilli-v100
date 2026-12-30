@@ -36,7 +36,27 @@ void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n) 
     // call are read side by side; a call per window would serialize them, so the windows of every range gather into
     // one ask, flushed in bounded batches to keep the reads in flight - and the memory they hold - bounded.
     const uintptr_t pg = page_bytes();
-    std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+    // Count the windows first: a small batch (a fetch's 64 ranges) stays on the stack, and a larger one goes to
+    // the heap vector as before, flushed in bounded batches.
+    size_t total = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* p = (const uint8_t*) addrs[i];
+        const uint64_t bytes = sizes[i];
+        if (p == nullptr || bytes == 0) continue;
+        const uintptr_t end = (uintptr_t) p + bytes;
+        total += (size_t) ((end - ((uintptr_t) p & ~(pg - 1)) + kPrefetchStep - 1) / kPrefetchStep);
+    }
+    if (total == 0) return;
+    constexpr size_t kStackEntries = 64;
+    WIN32_MEMORY_RANGE_ENTRY stack_entries[kStackEntries];
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> heap_entries;
+    if (total > kStackEntries) heap_entries.reserve(total);
+    WIN32_MEMORY_RANGE_ENTRY* entries = total <= kStackEntries ? stack_entries : heap_entries.data();
+    size_t count = 0;
+    const auto flush = [&] {
+        if (count > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG) count, entries, 0);
+        count = 0;
+    };
     for (size_t i = 0; i < n; ++i) {
         const uint8_t* p = (const uint8_t*) addrs[i];
         const uint64_t bytes = sizes[i];
@@ -46,15 +66,11 @@ void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n) 
             WIN32_MEMORY_RANGE_ENTRY entry{};
             entry.VirtualAddress = (PVOID) a;
             entry.NumberOfBytes = (SIZE_T) std::min<uintptr_t>(kPrefetchStep, end - a);
-            entries.push_back(entry);
-            if (entries.size() >= kMaxPrefetchEntries) {
-                (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG) entries.size(), entries.data(), 0);
-                entries.clear();
-            }
+            entries[count++] = entry;
+            if (count >= kMaxPrefetchEntries) flush();
         }
     }
-    if (!entries.empty())
-        (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG) entries.size(), entries.data(), 0);
+    flush();
 }
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {

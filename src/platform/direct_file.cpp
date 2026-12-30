@@ -131,16 +131,7 @@ struct DirectFile::Impl {
         return r;
     }
 
-    void issue(const Pending& p) {
-        Req* r;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            r = take();
-            // Counted before the read starts: a read that finishes at once can have its packet retrieved by a
-            // waiter before this thread would get the chance to record it, and a count that goes past zero leaves
-            // close() waiting for a packet that has already been taken.
-            ++inflight;
-        }
+    void issue(Req* r, const Pending& p) {
         std::memset(&r->ov, 0, sizeof r->ov);
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
         r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
@@ -194,8 +185,13 @@ struct DirectFile::Impl {
             if (stop && queue.empty()) return;
             const Pending p = queue.front();
             queue.pop_front();
+            Req* r = take();
+            // Counted before the read starts: a read that finishes at once can have its packet retrieved by a
+            // waiter before this thread would get the chance to record it, and a count that goes past zero leaves
+            // close() waiting for a packet that has already been taken.
+            ++inflight;
             lk.unlock();
-            issue(p);
+            issue(r, p);
             lk.lock();
         }
     }
