@@ -187,8 +187,8 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     return true;
 }
 
-void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
-    if (arrays_.empty() || positions >= backed_) return;
+bool PooledKv::trim(int64_t positions, SharedKvPool& shared) {
+    if (arrays_.empty() || positions >= backed_) return false;
     if (positions < 0) positions = 0;
     const std::lock_guard<std::mutex> lk(shared.mu);
     std::vector<uint64_t> want;
@@ -216,6 +216,7 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     }
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
     backed_ = positions;
+    return freed > 0;   // an extent went: the caches' captured graphs are stale; nothing went: they still hold
 }
 
 uint64_t PooledKv::backing() const {
