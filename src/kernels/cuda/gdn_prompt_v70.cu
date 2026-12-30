@@ -12,6 +12,7 @@
 // pays its launch and its code.
 #include "gdn_prompt_v70.hpp"
 
+#include "basalt/kernels/func_attr.hpp"
 #include "basalt/kernels/mma884.cuh"
 #include "basalt/kernels/silu.cuh"
 #include "basalt/log.hpp"
@@ -469,11 +470,7 @@ void run(float* state, float* hist, const float* qkv, const float* conv_w, const
         basalt::log::error("basalt", "gdn recurrence (V100): the convolution's taps are not aligned to 16 bytes");
         std::abort();
     }
-    // the shared-memory opt-in is per device
-    if (cudaFuncSetAttribute(gdn_v70_chunk_kernel<VPK>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Shared<VPK>)) != cudaSuccess) {
-        basalt::log::error("basalt", "gdn recurrence (V100): shared-memory opt-in failed");
-        std::abort();
-    }
+    opt_in_smem((const void*) gdn_v70_chunk_kernel<VPK>, sizeof(Shared<VPK>), "gdn recurrence (V100)");
     gdn_v70_prepare_kernel<VPK><<<dim3(blocks, HK), NT, 0, s>>>(qkv, hist, conv_w, gate, beta, eps, (int) T, packets);
     gdn_v70_chunk_kernel<VPK><<<dim3(S / DV, HK), NT, sizeof(Shared<VPK>), s>>>(state, qkv, hist, conv_w, packets, y, (int) T);
     gdn_v70_history_kernel<HV><<<(2 * HK * S + HV * S) / 128, 128, 0, s>>>(hist, qkv, T);   // once both have read the one before it
