@@ -398,6 +398,27 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     return true;
 }
 
+bool Mistral5Model::bf16_weights_ok(const std::string& name, const TensorRef* t, int file, std::string& err) {
+    std::vector<uint16_t> chunk(1 << 20);   // 2 MiB of weights
+    uint64_t done = 0;
+    while (done < t->bytes) {
+        const uint64_t n = std::min<uint64_t>(chunk.size() * 2, t->bytes - done);
+        if (!platform::pread_all(file, chunk.data(), n, t->offset + done)) {
+            err = "cannot read " + name + " to check its weights";
+            return false;
+        }
+        for (uint64_t i = 0; i < n / 2; ++i) {
+            const unsigned exp = (chunk[i] >> 8) & 0x7Fu;
+            if (exp >= 137 || exp == 127) {   // |w| >= 1024 (bf16_up's shift overflows fp16), or an inf/NaN
+                err = name + " has a weight of at least 1024 in magnitude (or not finite): the V100's bf16_up overflows it";
+                return false;
+            }
+        }
+        done += n;
+    }
+    return true;
+}
+
 bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m,
                          std::string& err) {
     const TensorRef* t = pack_.find(name);
@@ -405,6 +426,7 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
+    if (!bf16_weights_ok(name, t, file, err)) return false;
     void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;

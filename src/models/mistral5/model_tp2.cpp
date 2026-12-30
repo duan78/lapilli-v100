@@ -296,6 +296,7 @@ bool Mistral5Model::bf16_rep_tp2(const std::string& name, int64_t rows, int64_t 
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
+    if (!bf16_weights_ok(name, t, file, err)) return false;
     void* d0 = device_buf(t->bytes, 0);
     void* d1 = device_buf(t->bytes, 1);
     if (!d0 || !d1) {
@@ -327,6 +328,7 @@ bool Mistral5Model::bf16_rows_tp2(const std::string& name, int64_t full_rows, in
         err = name + (t ? " is not BF16 [" + std::to_string(full_rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
+    if (!bf16_weights_ok(name, t, file, err)) return false;
     const uint64_t rb = (uint64_t) K * 2;
     const uint64_t local_bytes = (uint64_t) local_rows * rb;
     auto* d0 = static_cast<uint8_t*>(device_buf(local_bytes, 0));
@@ -365,11 +367,11 @@ bool Mistral5Model::bf16_ksplit_tp2(const std::string& name, int64_t rows, int64
         err = "out of device memory loading " + name;
         return false;
     }
+    if (!bf16_weights_ok(name, t, file, err)) return false;
     const uint64_t off = kshard_stage_.size();
     kshard_stage_.resize(off + t->bytes);
     ksplit_jobs_.push_back({off, d0, d1, rows, rb});
     (void) reads;
-    (void) file;
     m0 = {static_cast<const uint16_t*>(d0), rows, half_K};
     m1 = {static_cast<const uint16_t*>(d1), rows, half_K};
     weight_bytes_ += local_bytes;

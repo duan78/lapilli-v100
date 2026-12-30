@@ -209,6 +209,9 @@ private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
+    /// (Lapilli) every weight of a BF16 matrix below 1024 in magnitude and finite: a larger one overflows the V100's
+    /// bf16_up shift into an fp16 inf.  Scanned from the file at load, before the copy is queued.
+    bool bf16_weights_ok(const std::string& name, const TensorRef* t, int file, std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);

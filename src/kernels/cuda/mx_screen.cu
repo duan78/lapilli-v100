@@ -4,6 +4,7 @@
 #include "basalt/kernels/mx8_v70.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/log.hpp"
 #include "mx_mma.cuh"
 
@@ -239,6 +240,11 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
 
 void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
                             const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream) {
+    if (basalt::volta::card()) {   // launch_partial takes the native mmvq (the later cards' tensor cores): a V100's
+                                   // partial screen is refused, as mx_screen_top1's V70 path is taken instead
+        basalt::log::error("basalt", "mx_screen_top1_partial: no partial screen on a V100");
+        std::exit(1);
+    }
     check_width(n_in, "mx_screen_top1_partial");
     const cudaStream_t s = (cudaStream_t) stream;
     float2* cand = (float2*) scratch;

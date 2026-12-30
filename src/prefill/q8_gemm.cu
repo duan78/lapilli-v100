@@ -996,6 +996,10 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     }
     if (volta_card()) {   // (Lapilli) a V100: gemm_v70_hmma_kernel (the tensor cores, the dp4a kernel's bits) or gemm_v70_kernel,
                           // one launch a segment (each the bits of its gemm alone)
+        if (epi == Epilogue::StoreBF16) {
+            basalt::log::error("basalt", "prefill q8 (V100): StoreBF16 is not stored by the V100 kernels (fp32 outputs only)");
+            std::exit(1);
+        }
         const float* a_sc = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, w_cols));
         const bool hmma = v70_hmma_on() && ((uintptr_t) act & 15) == 0;   // w_cols a multiple of 64: whole stages
         for (int i = 0; i < nseg; ++i) {
