@@ -161,13 +161,15 @@ endfunction()
 # ggml dot products pick their VNNI form by __AVX512VNNI__), so they are defined to match what the GNU flags give:
 # without it a file compiles down its no-VNNI path and runs slower than the same build on Linux. __BMI2__ is left
 # alone because -mavx2 and -mavx512* do not enable BMI2 either, so that branch is out on both platforms.
+# /arch:AVX2 is the same story one rung down: it accepts the AVX-VNNI intrinsics but leaves __AVXVNNI__ undefined,
+# so the AVX-VNNI ggml dots would take the maddubs fallback under MSVC; the flag below defines it to match -mavxvnni.
 if(MSVC)
   # /arch:AVX512 also permits conflict detection instructions in the dispatched objects.
   set_property(SOURCE src/kernels/cpu/expert_layout.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_REQUIRE_AVX512CD)
   set(_isa_avx512_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1;-D__AVX512VBMI__=1")
   set(_isa_avx512_novbmi_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1")
   set(_isa_avx2_flags "/arch:AVX2;-D__F16C__=1")
-  set(_isa_avxvnni_flags "/arch:AVX2;-D__F16C__=1")
+  set(_isa_avxvnni_flags "/arch:AVX2;-D__F16C__=1;-D__AVXVNNI__=1")
   set(_isa_avxvnniint8_flags "/arch:AVX2;-D__F16C__=1")
   set(_isa_avx1_flags "/arch:AVX")
 else()
