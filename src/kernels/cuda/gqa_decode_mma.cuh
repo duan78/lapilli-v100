@@ -9,6 +9,7 @@
 #include "basalt/kernels/kv_cells.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/weight_load.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -856,13 +857,13 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma2_kernel(const float* q_
                         const KvInt8& c8 = far_kv ? fr.q8 : q8;
                         const int8_t* src = v_too ? c8.v : c8.k;
                         const uint16_t* sc = v_too ? c8.vs : c8.ks;
-                        const int2 b = *reinterpret_cast<const int2*>(kv_head(src, c8.cs, ce, n_kv, kvh, HD) + d8);
+                        const int2 b = basalt::volta::ldg_weight(reinterpret_cast<const int2*>(kv_head(src, c8.cs, ce, n_kv, kvh, HD) + d8));
                         const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head(sc, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
                         if (v_too) fv[u] = w;
                         else fk[u] = w;
                     } else {
                         const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
-                        const uint4 w = *reinterpret_cast<const uint4*>(kv_head(src, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
+                        const uint4 w = basalt::volta::ldg_weight(reinterpret_cast<const uint4*>(kv_head(src, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8));
                         if (v_too) fv[u] = w;
                         else fk[u] = w;
                     }
@@ -872,13 +873,13 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma2_kernel(const float* q_
                         const KvInt8& c8 = far_kv ? fr.q8 : q8;
                         const int8_t* src = v_too ? c8.v : c8.k;
                         const uint16_t* sc = v_too ? c8.vs : c8.ks;
-                        const int2 b = *reinterpret_cast<const int2*>(src + row * HD + d8);
+                        const int2 b = basalt::volta::ldg_weight(reinterpret_cast<const int2*>(src + row * HD + d8));
                         const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, sc[row * (HD / 64) + d8 / 64], 0);
                         if (v_too) fv[u] = w;
                         else fk[u] = w;
                     } else {
                         const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
-                        const uint4 w = *reinterpret_cast<const uint4*>(src + row * HD + d8);
+                        const uint4 w = basalt::volta::ldg_weight(reinterpret_cast<const uint4*>(src + row * HD + d8));
                         if (v_too) fv[u] = w;
                         else fk[u] = w;
                     }
@@ -1108,7 +1109,7 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
                         for (int u = 0; u < LPT; ++u) {
                             uint4 w = make_uint4(0, 0, 0, 0);
                             if (cell_t + CSTEP * u < lim) {
-                                const int2 b2 = *reinterpret_cast<const int2*>(src + u * bstep);
+                                const int2 b2 = basalt::volta::ldg_weight(reinterpret_cast<const int2*>(src + u * bstep));
                                 w = make_uint4((unsigned) b2.x, (unsigned) b2.y, *reinterpret_cast<const uint16_t*>(sc + u * bstep), 0);
                             }
                             if (v_too) fv[u] = w;
@@ -1120,7 +1121,7 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
 #pragma unroll
                         for (int u = 0; u < LPT; ++u) {
                             uint4 w = make_uint4(0, 0, 0, 0);
-                            if (cell_t + CSTEP * u < lim) w = *reinterpret_cast<const uint4*>(src + u * bstep);
+                            if (cell_t + CSTEP * u < lim) w = basalt::volta::ldg_weight(reinterpret_cast<const uint4*>(src + u * bstep));
                             if (v_too) fv[u] = w;
                             else fk[u] = w;
                         }
@@ -1136,7 +1137,7 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
                 for (int u = 0; u < LPT; ++u) {
                     uint4 w = make_uint4(0, 0, 0, 0);
                     if (cell_t + CSTEP * u < lim) {
-                        const int2 b2 = *reinterpret_cast<const int2*>(src + u * rstep * HD);
+                        const int2 b2 = basalt::volta::ldg_weight(reinterpret_cast<const int2*>(src + u * rstep * HD));
                         w = make_uint4((unsigned) b2.x, (unsigned) b2.y, sc[u * rstep * (HD / 64)], 0);
                     }
                     if (v_too) fv[u] = w;
@@ -1147,7 +1148,7 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
 #pragma unroll
                 for (int u = 0; u < LPT; ++u) {
                     uint4 w = make_uint4(0, 0, 0, 0);
-                    if (cell_t + CSTEP * u < lim) w = *reinterpret_cast<const uint4*>(src + u * rstep * HD);
+                    if (cell_t + CSTEP * u < lim) w = basalt::volta::ldg_weight(reinterpret_cast<const uint4*>(src + u * rstep * HD));
                     if (v_too) fv[u] = w;
                     else fk[u] = w;
                 }
@@ -1170,13 +1171,13 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
                         const KvInt8& c8 = far_kv ? fr.q8 : q8;
                         const int8_t* src = v_too ? c8.v : c8.k;
                         const uint16_t* sc = v_too ? c8.vs : c8.ks;
-                        const int2 b = *reinterpret_cast<const int2*>(kv_head(src, c8.cs, ce, n_kv, kvh, HD) + d8);
+                        const int2 b = basalt::volta::ldg_weight(reinterpret_cast<const int2*>(kv_head(src, c8.cs, ce, n_kv, kvh, HD) + d8));
                         const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, kv_head(sc, c8.cs, ce, n_kv, kvh, HD / 64)[d8 / 64], 0);
                         if (v_too) fv[u] = w;
                         else fk[u] = w;
                     } else {
                         const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
-                        const uint4 w = *reinterpret_cast<const uint4*>(kv_head(src, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8);
+                        const uint4 w = basalt::volta::ldg_weight(reinterpret_cast<const uint4*>(kv_head(src, far_kv ? 0 : q8.cs, ce, n_kv, kvh, HD) + d8));
                         if (v_too) fv[u] = w;
                         else fk[u] = w;
                     }
@@ -1186,13 +1187,13 @@ __global__ void __launch_bounds__(128 * NTB) decode_wmma3_kernel(const float* q_
                         const KvInt8& c8 = far_kv ? fr.q8 : q8;
                         const int8_t* src = v_too ? c8.v : c8.k;
                         const uint16_t* sc = v_too ? c8.vs : c8.ks;
-                        const int2 b = *reinterpret_cast<const int2*>(src + row * HD + d8);
+                        const int2 b = basalt::volta::ldg_weight(reinterpret_cast<const int2*>(src + row * HD + d8));
                         const uint4 w = make_uint4((unsigned) b.x, (unsigned) b.y, sc[row * (HD / 64) + d8 / 64], 0);
                         if (v_too) fv[u] = w;
                         else fk[u] = w;
                     } else {
                         const __half* src = v_too ? (far_kv ? (const __half*) fr.v : vc) : (far_kv ? (const __half*) fr.k : kc);
-                        const uint4 w = *reinterpret_cast<const uint4*>(src + row * HD + d8);
+                        const uint4 w = basalt::volta::ldg_weight(reinterpret_cast<const uint4*>(src + row * HD + d8));
                         if (v_too) fv[u] = w;
                         else fk[u] = w;
                     }
