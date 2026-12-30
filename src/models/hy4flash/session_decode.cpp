@@ -185,8 +185,18 @@ bool Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t
     sp.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {   // the penalties' history of each row of the window
+        if (history_len_ > kHistoryCap) {
+            err = "hy4flash: the penalty history is wider than kHistoryCap";
+            return false;
+        }
         const size_t n = (size_t) kMaxWindow * history_len_;
         if (d_hist_len_ < n) {
+            // Geometric growth, capped at kMaxWindow * kHistoryCap ints: the host_sync + cudaFree + cudaMalloc
+            // below is paid a handful of times as the penalty window widens, not once per widening. The cap bounds
+            // the over-allocation to one window's history at the widest window.
+            size_t next_len = d_hist_len_ ? d_hist_len_ * 2 : n;
+            if (next_len < n) next_len = n;
+            if (next_len > (size_t) kMaxWindow * kHistoryCap) next_len = (size_t) kMaxWindow * kHistoryCap;
             if (d_hist_) {
                 core::window_sync::host_sync(st);   // inside the window: freeing the history ends its queued draws
                 cudaFree(d_hist_);
@@ -194,13 +204,13 @@ bool Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t
                 d_hist_len_ = 0;
             }
             int* next = nullptr;
-            if (cudaMalloc((void**) &next, n * 4) != cudaSuccess) {
+            if (cudaMalloc((void**) &next, next_len * 4) != cudaSuccess) {
                 cudaGetLastError();
                 err = "out of device memory for the sampling history";
                 return false;
             }
             d_hist_ = next;
-            d_hist_len_ = n;
+            d_hist_len_ = next_len;
         }
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * (size_t) history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
     }
