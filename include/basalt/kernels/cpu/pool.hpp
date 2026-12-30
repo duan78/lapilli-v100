@@ -290,7 +290,12 @@ private:
     // kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    // One cache line per worker: a worker's state store must not invalidate the line its neighbours' states sit
+    // on. No timestamp here - the host's `hstate_ms_` is the diagnostic one.
+    struct alignas(64) WorkerState {
+        std::atomic<int32_t> state{kParked};
+    };
+    std::unique_ptr<WorkerState[]> wstate_;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index
@@ -357,7 +362,8 @@ private:
         uint32_t n;
     };
     std::vector<WarmSpan> warm_[kMaxGroups];
-    std::atomic<int> warm_next_[kMaxGroups] = {};
+    // One cache line per group: every worker fetch_adds its own group's next span.
+    alignas(64) std::atomic<int> warm_next_[kMaxGroups] = {};
     mutable std::atomic<uint64_t> warm_sink_{0};
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;

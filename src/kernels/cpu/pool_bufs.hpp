@@ -13,8 +13,9 @@ struct ExpertPool::Exl3PoolBuf {
     Exl3Act g_act[MAXT];
     Exl3Act u_act[MAXT];
     Exl3Act d_act[MAXT];
-    std::atomic<uint8_t> g_state[MAXT];   // 0 = idle, 1 = prepping, 2 = ready
-    std::atomic<uint8_t> u_state[MAXT];
+    // One cache line per row: workers spin on their own row's state while others store theirs.
+    alignas(64) std::atomic<uint8_t> g_state[MAXT];   // 0 = idle, 1 = prepping, 2 = ready
+    alignas(64) std::atomic<uint8_t> u_state[MAXT];
 };
 
 struct alignas(64) ExpertPool::FusedBlocks {
