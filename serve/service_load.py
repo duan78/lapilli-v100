@@ -105,6 +105,15 @@ class ServiceLoad:
             if mine:
                 ctl.release()
 
+    def _start_config(self):
+        """What a restart would start with: the engine's launch lines, the VRAM reserve reapplied after it, and the
+        adapters placed on it. The fingerprint of a fatal verification failure: the same one means the same start."""
+        lora = ()
+        if getattr(self, "lora", None) is not None and hasattr(self.lora, "adapters"):
+            lora = tuple((getattr(a, "number", None), getattr(a, "name", None)) for a in self.lora.adapters())
+        spawn = getattr(self.engine, "spawn", None)
+        return (tuple(spawn) if isinstance(spawn, (list, tuple)) else spawn, getattr(self, "vram_reserve", None), lora)
+
     def _ensure_loaded(self):
         if self.stopping.is_set():
             raise EngineDied("the server is stopping")
@@ -153,11 +162,22 @@ class ServiceLoad:
             pass
         elif getattr(self.engine, "unloaded", False):
             print("[server] loading the model again", flush=True)
+            self._fatal_seen = None                          # an explicit unload is a fresh start
         else:
             note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
             if not note:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
                 note = f"the engine stopped (exit code {code})"
+            if note.startswith("unrecoverable verification failure"):
+                cfg = self._start_config()
+                if getattr(self, "_fatal_seen", None) == (note, cfg):
+                    log = getattr(self.engine, "log_path", None)
+                    raise EngineStartError(
+                        "the engine died of an unrecoverable verification failure and nothing has changed since the "
+                        "start that failed the same way" + (f", log {log}" if log else "") +
+                        "; change the configuration (engine settings, VRAM reserve, adapters) or unload the model "
+                        "before starting it again", log)
+                self._fatal_seen = (note, cfg)
             log = getattr(self.engine, "log_path", None)
             print(f"[server] warning: {note}, restarting it{', log ' + log if log else ''}", flush=True)
         try:

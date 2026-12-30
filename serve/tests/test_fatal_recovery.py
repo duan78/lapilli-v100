@@ -1,6 +1,7 @@
 """Real pipe/process protocol regression for a native ERR that leaves its process alive."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -8,11 +9,13 @@ import time
 import unittest
 import json
 import urllib.request
+from serve import voice_companions as K
 from serve.frontend import ChatTemplate
-from serve.engine.errors import EngineDied
+from serve.engine.errors import EngineDied, EngineStartError
 from serve.engine.process import ProcessEngine
 from serve.handler import serve
 from serve.service import Service
+from serve.service_load import ServiceLoad
 from serve.util.text import ByteTokenizer
 
 FAKE=r'''
@@ -120,4 +123,129 @@ class FatalRecovery(unittest.TestCase):
     def test_closed_serial_engine_rejects_without_accessing_closed_pipe(self):
         e=self.engine();e.close()
         with self.assertRaises(EngineDied):list(e.generate([1],8,{},threading.Event()))
+
+
+FATAL_NOTE = "unrecoverable verification failure: verify: timed out at layer 18; its GPU waits were released and the GPU finished (#267)"
+
+
+class FakeDeadEngine:
+    """An engine that died fatally and whose restart fails the same way, whatever it is asked."""
+    def __init__(self):
+        self.asleep = False
+        self.known_ctx = 4096          # a load happened before: _ensure_loaded's `again`
+        self.unloaded = False
+        self.spawn = ("fake", ["--x"], None, None, None)
+        self.log_path = "/tmp/fake-engine.log"
+        self.restarts = 0
+        self.note = FATAL_NOTE
+
+    def death_note(self):
+        return self.note
+
+    def exit_code(self):
+        return 1
+
+    def restart(self, tries=3):
+        self.restarts += 1
+        raise EngineStartError("the engine did not start", self.log_path)
+
+
+class FatalRestartRefusal(unittest.TestCase):
+    """After a start fails with the same unrecoverable verification failure, _ensure_loaded refuses to start it again
+    until the configuration changes or the model is unloaded: the same start would fail the same way."""
+
+    def setUp(self):
+        svc = object.__new__(ServiceLoad)
+        svc.stopping = threading.Event()
+        svc.engine = FakeDeadEngine()
+        svc.loaded = lambda: False
+        svc.vision = None
+        svc.release_gpu = None
+        svc.before_load = None
+        svc.min_free_vram_mib = None
+        svc.booting = False
+        svc.start_tries = 3
+        svc.vram_reserve = None
+        svc.model = "test"
+        svc.lora = None
+        self.svc, self.e = svc, svc.engine
+
+    def test_second_identical_fatal_start_is_refused(self):
+        with self.assertRaises(EngineStartError):
+            self.svc._ensure_loaded()
+        self.assertEqual(self.e.restarts, 1, "the first start after a fatal death is attempted")
+        with self.assertRaisesRegex(EngineStartError, "nothing has changed"):
+            self.svc._ensure_loaded()
+        self.assertEqual(self.e.restarts, 1, "no second restart with the same configuration")
+
+    def test_a_configuration_change_allows_the_start_again(self):
+        for _ in range(2):
+            with self.assertRaises(EngineStartError):
+                self.svc._ensure_loaded()
+        self.assertEqual(self.e.restarts, 1)
+        self.svc.vram_reserve = 512
+        with self.assertRaises(EngineStartError):
+            self.svc._ensure_loaded()
+        self.assertEqual(self.e.restarts, 2, "a changed reserve starts it again")
+
+    def test_an_unload_clears_the_refusal(self):
+        for _ in range(2):
+            with self.assertRaises(EngineStartError):
+                self.svc._ensure_loaded()
+        self.assertEqual(self.e.restarts, 1)
+        self.e.unloaded = True
+        with self.assertRaises(EngineStartError):
+            self.svc._ensure_loaded()
+        self.assertEqual(self.e.restarts, 2, "an explicit unload is a fresh start")
+
+    def test_a_plain_crash_restarts_as_before(self):
+        self.e.note = "the engine stopped (exit code 1)"
+        for _ in range(2):
+            with self.assertRaises(EngineStartError):
+                self.svc._ensure_loaded()
+        self.assertEqual(self.e.restarts, 2, "only the fatal verification failure is held back")
+
+
+class ProcessStopSecondWait(unittest.TestCase):
+    """voice_companions.Process.stop(): the wait after kill() may time out too, and stop() still answers, keeping proc."""
+
+    class Stubborn:
+        stdin = stdout = None
+
+        def __init__(self):
+            self.killed = False
+            self.waits = 0
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            self.waits += 1
+            raise subprocess.TimeoutExpired("fake", timeout)
+
+    def test_second_wait_is_suppressed_and_proc_is_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = K.Process(Path(d) / "companion.log")
+            p.proc = self.Stubborn()
+            p.stop()                                           # must not raise
+            self.assertTrue(p.proc.killed)
+            self.assertEqual(p.proc.waits, 2)
+            self.assertIsNotNone(p.proc, "stop() never clears proc")
+
+    def test_a_dead_process_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = K.Process(Path(d) / "companion.log")
+            p.proc = self.Stubborn()
+            p.proc.poll = lambda: 0
+            p.stop()
+            self.assertEqual(p.proc.waits, 0)
+            self.assertFalse(p.proc.killed)
+
+
 if __name__=='__main__':unittest.main()

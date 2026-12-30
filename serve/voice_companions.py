@@ -112,7 +112,8 @@ class Process:
                 p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 p.kill()
-                p.wait(timeout=5)
+                with contextlib.suppress(subprocess.TimeoutExpired):   # even a killed process may linger: stop() answers
+                    p.wait(timeout=5)
         for f in (p.stdin, p.stdout):
             if f is not None:
                 try:
