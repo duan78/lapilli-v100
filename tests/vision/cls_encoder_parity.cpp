@@ -22,7 +22,9 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "vision_kernels.cuh"
@@ -34,6 +36,10 @@ namespace {
 constexpr int E = 1024, F = 4096, LAYERS = 2, EDGE = 32, PROJ = 2304, P = 20, H = 16, D = 64;
 int g_fail = 0;
 std::mt19937 rng(23);
+
+// The encoder runs in fp16 on a V100 (its `image_f16_v70` decision), where its patch rows round finer than the CPU
+// reference's bf16 ones: the embed tap then differs by the rounding difference itself (~1e-3), not by an error.
+bool encoder_fp16() { return basalt::volta::card() && basalt::core::exp_flag("image_f16_v70", 1) != 0; }
 
 void verdict(const std::string& what, double got, double gate, bool less = true) {
     const bool ok = less ? got <= gate : got >= gate;
@@ -322,8 +328,9 @@ void check_encoder(const basalt::core::FileRange& fr, int w, int h) {
         return;
     }
     const std::string tag = " " + std::to_string(w) + "x" + std::to_string(h) + " (" + std::to_string(m) + " cells)";
-    verdict("embed (class token, patches + positions)" + tag, rel_l2(d["embed"].data(), c["embed"].data(), c["embed"].size()), 1e-5);
-    verdict("pre-norm" + tag, rel_l2(d["pre_ln"].data(), c["pre_ln"].data(), c["pre_ln"].size()), 1e-5);
+    verdict("embed (class token, patches + positions)" + tag, rel_l2(d["embed"].data(), c["embed"].data(), c["embed"].size()),
+            encoder_fp16() ? 5e-3 : 1e-5);
+    verdict("pre-norm" + tag, rel_l2(d["pre_ln"].data(), c["pre_ln"].data(), c["pre_ln"].size()), encoder_fp16() ? 5e-3 : 1e-5);
     for (int l = 0; l < LAYERS; ++l) {
         const std::string n = "layer_out." + std::to_string(l);
         verdict(n + tag, rel_l2(d[n].data(), c[n].data(), c[n].size()), 3e-2);
@@ -477,7 +484,7 @@ void bench() {
          (double) T * 3 * E * 4 + (double) T * 3 * E * 2 + (double) T * 64 * 4);
     line("scaled residual (42437 x 1024)", time_us([&] { launch_bias_scale_residual(x, g, vec, vec, T, E, nullptr); }),
          (double) T * E * 12);
-    line("fp32 -> bf16 (42436 x 1024)", time_us([&] { launch_to_bf16(x + E, d_rows, (size_t) n * E, nullptr); }),
+    line("fp32 -> 16-bit (42436 x 1024)", time_us([&] { launch_to_16(x + E, d_rows, (size_t) n * E, nullptr); }),
          (double) n * E * 6);
     line("layernorm in place (42437 x 1024)", time_us([&] { launch_layernorm_inplace(x, vec, vec, T, 1e-5f, nullptr); }),
          (double) T * E * 8);

@@ -7,8 +7,9 @@
 //
 // kernels: random inputs at the real geometry (1152 columns, 16 heads of 72); each result against a double
 // precision host computation of the same operation, bitwise repeatability, and a row's independence of the rows
-// around it; then a timing line per kernel.  encoder: per tap relative L2 against the CPU encoder run with the same
-// bf16 input rounding, and the end-to-end time.  video: a clip's groups through the two-tap patch embedding (the CPU
+// around it; each producer also in its fp16 mode, the V100 path, against the same reference; then a timing line
+// per kernel, and the bf16 and fp16 products at the encoder's largest shape.  encoder: per tap relative L2
+// against the CPU encoder run with the same bf16 input rounding, and the end-to-end time.  video: a clip's groups through the two-tap patch embedding (the CPU
 // encoder against a double precision W0.a + W1.b, a pair of equal frames against the still-picture path, the CUDA
 // encoder against the CPU one per group) and a microbench line for the K = 1536 patch product.  Exit status 1 when a
 // gate fails.
@@ -22,11 +23,15 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <cublas_v2.h>
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/video.hpp"
@@ -101,6 +106,93 @@ double time_ms(F fn, int iters = 20) {
 
 __half to_half(float f) { return __float2half_rn(f); }
 
+// The encoder runs in fp16 on a V100 (its `image_f16_v70` decision), where its patch rows round finer than the CPU
+// reference's bf16 ones: the embed tap then differs by the rounding difference itself (~1e-3), not by an error.
+bool encoder_fp16() { return basalt::volta::card() && basalt::core::exp_flag("image_f16_v70", 1) != 0; }
+
+// The 16-bit rows as fp16 bits: the same buffers the bf16 runs write, read back as `__half`.
+std::vector<float> host_f16(const __nv_bfloat16* d, size_t n) {
+    const auto bits = host(reinterpret_cast<const uint16_t*>(d), n);
+    std::vector<float> h(n);
+    for (size_t i = 0; i < n; ++i) h[i] = __half2float(__ushort_as_half(bits[i]));
+    return h;
+}
+
+// Both 16-bit products against a double reference built from each path's own converted inputs, then the two
+// at the encoder's largest shape: on a V100 bf16 has no tensor-core path and fp16 does.
+void test_gemm16() {
+    std::printf("16-bit products (fp32 accumulate)\n");
+    const int M = 1024, N = 512, K = 256;
+    std::vector<float> xf = randn((size_t) M * K, 0.5f), wf = randn((size_t) N * K, 0.05f);
+    std::vector<uint16_t> xb((size_t) M * K), xh((size_t) M * K), wb((size_t) N * K), wh((size_t) N * K);
+    for (size_t i = 0; i < xb.size(); ++i) xb[i] = __float2bfloat16_rn(xf[i]);
+    for (size_t i = 0; i < xh.size(); ++i) xh[i] = basalt::kernels::f16_row(xf[i]);
+    for (size_t i = 0; i < wb.size(); ++i) wb[i] = __float2bfloat16_rn(wf[i]);
+    for (size_t i = 0; i < wh.size(); ++i) wh[i] = basalt::kernels::f16_row(wf[i]);
+    auto ref = [&](const std::vector<uint16_t>& X, const std::vector<uint16_t>& W, bool f16) {
+        std::vector<double> Y((size_t) M * N);
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                double acc = 0;
+                for (int k = 0; k < K; ++k) {
+                    const double xv = f16 ? basalt::kernels::f32_from_f16(X[(size_t) m * K + k])
+                                          : __bfloat162float(__ushort_as_bfloat16(X[(size_t) m * K + k]));
+                    const double wv = f16 ? basalt::kernels::f32_from_f16(W[(size_t) n * K + k])
+                                          : __bfloat162float(__ushort_as_bfloat16(W[(size_t) n * K + k]));
+                    acc += xv * wv;
+                }
+                Y[(size_t) m * N + n] = acc;
+            }
+        return Y;
+    };
+    cublasHandle_t blas;
+    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) { std::printf("cublasCreate failed\n"); std::exit(2); }
+    uint16_t *dX, *dW;
+    float *dY;
+    CHECK(cudaMalloc(&dX, xb.size() * 2)); CHECK(cudaMalloc(&dW, wb.size() * 2)); CHECK(cudaMalloc(&dY, (size_t) M * N * 4));
+    for (const auto& [X, W, dt, f16, gate, name] : std::initializer_list<std::tuple<const std::vector<uint16_t>&, const std::vector<uint16_t>&, cublasDataType_t, bool, double, const char*>>{
+             {xb, wb, CUDA_R_16BF, false, 4e-3, "bf16 product"},
+             {xh, wh, CUDA_R_16F, true, 1e-3, "fp16 product"},
+         }) {
+        CHECK(cudaMemcpy(dX, X.data(), X.size() * 2, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(dW, W.data(), W.size() * 2, cudaMemcpyHostToDevice));
+        const float one = 1.f, zero = 0.f;
+        if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, dW, dt, K, dX, dt, K, &zero, dY, CUDA_R_32F, N,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+            std::printf("cublasGemmEx failed\n");
+            std::exit(2);
+        }
+        CHECK(cudaDeviceSynchronize());
+        std::vector<double> got, r = ref(X, W, f16);
+        for (double v : host(dY, (size_t) M * N)) got.push_back(v);
+        verdict(name, rel_l2(got, r), gate);
+    }
+    cudaFree(dX); cudaFree(dW); cudaFree(dY);
+    for (const auto& [dt, name] : std::initializer_list<std::pair<cublasDataType_t, const char*>>{{CUDA_R_16BF, "bf16"},
+                                                                                                   {CUDA_R_16F, "fp16"}}) {
+        const int BM = 16384, BN = 4304, BK = 1152;
+        std::vector<uint16_t> ones((size_t) BM * BK, 0x3c00), onesw((size_t) BN * BK, 0x3c00);
+        uint16_t *bX, *bW;
+        float* bY;
+        CHECK(cudaMalloc(&bX, ones.size() * 2)); CHECK(cudaMalloc(&bW, onesw.size() * 2)); CHECK(cudaMalloc(&bY, (size_t) BM * BN * 4));
+        CHECK(cudaMemcpy(bX, ones.data(), ones.size() * 2, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(bW, onesw.data(), onesw.size() * 2, cudaMemcpyHostToDevice));
+        const float one = 1.f, zero = 0.f;
+        const double ms = time_ms([&] {
+            if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, BN, BM, BK, &one, bW, dt, BK, bX, dt, BK, &zero, bY, CUDA_R_32F, BN,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                std::printf("cublasGemmEx failed\n");
+                std::exit(2);
+            }
+        });
+        const double flop = 2.0 * BM * BN * BK;
+        std::printf("  bench %s product M=%d N=%d K=%d %9.1f us/call  %6.1f TFLOP/s\n", name, BM, BN, BK, ms * 1e3,
+                    flop / 1e12 / (ms / 1e3));
+        cudaFree(bX); cudaFree(bW); cudaFree(bY);
+    }
+    cublasDestroy(blas);
+}
+
 void test_attention() {
     for (const int Dh : {72, 64}) {   // the 1152-wide towers' heads (padded to 80) and the class-token tower's
         const int DPh = Dh == 72 ? 80 : 64, W = H * Dh;
@@ -160,6 +252,18 @@ void test_attention() {
             std::snprintf(name, sizeof name, "n=%d%s", n, same ? "" : " (not repeatable)");
             verdict(name, rel_l2(got, ref), 4e-3);
             if (!same) ++g_fail;
+            // the fp16 output (the V100 path) against the same reference
+            launch_attention(dq, dk, dv, dout, n, 0, n, Dh, scale_log2, 0, true);
+            CHECK(cudaDeviceSynchronize());
+            const auto o16 = host_f16(dout, (size_t) n * W);
+            std::vector<double> got16;
+            for (int ri = 0; ri < rows; ++ri) {
+                const int t = n <= 64 ? ri : (int) ((int64_t) ri * (n - 1) / (rows - 1));
+                for (int h = 0; h < H; ++h)
+                    for (int d = 0; d < Dh; ++d) got16.push_back(o16[(size_t) t * W + h * Dh + d]);
+            }
+            std::snprintf(name, sizeof name, "n=%d fp16", n);
+            verdict(name, rel_l2(got16, ref), 1e-3);
             cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout);
         }
         for (int n : {1024, 4096, 16384}) {
@@ -198,7 +302,14 @@ void test_layernorm() {
         }
     }
     verdict("37 rows", rel_l2(got, ref), 4e-3);
-    // a row alone gives the same bits as inside the batch
+    // the fp16 rows (the V100 path) against the same reference, and a row alone gives the same bits as inside the batch
+    __nv_bfloat16* dy16 = dev_empty<__nv_bfloat16>((size_t) n * E);
+    launch_layernorm(dx, dw, db, dy16, n, E, 1e-6f, 0, true);
+    CHECK(cudaDeviceSynchronize());
+    const auto y16 = host_f16(dy16, (size_t) n * E);
+    std::vector<double> got16;
+    for (double v : y16) got16.push_back(v);
+    verdict("37 rows fp16", rel_l2(got16, ref), 1e-3);
     __nv_bfloat16* d1 = dev_empty<__nv_bfloat16>(E);
     launch_layernorm(dx + (size_t) 20 * E, dw, db, d1, 1, E, 1e-6f, 0);
     CHECK(cudaDeviceSynchronize());
@@ -212,7 +323,9 @@ void test_layernorm() {
     const double ms = time_ms([&] { launch_layernorm(dxb, dw, db, dyb, big, E, 1e-6f, 0); });
     const double gb = (double) big * E * (4 + 2) / 1e9;
     std::printf("  bench layernorm n=%d %9.1f us/call  %6.0f GB/s\n", big, ms * 1e3, gb / (ms * 1e-3));
-    cudaFree(dxb); cudaFree(dyb); cudaFree(d1); cudaFree(dy); cudaFree(dx); cudaFree(dw); cudaFree(db);
+    const double ms16 = time_ms([&] { launch_layernorm(dxb, dw, db, dyb, big, E, 1e-6f, 0, true); });
+    std::printf("  bench layernorm fp16 n=%d %9.1f us/call  %6.0f GB/s\n", big, ms16 * 1e3, gb / (ms16 * 1e-3));
+    cudaFree(dxb); cudaFree(dyb); cudaFree(dy16); cudaFree(d1); cudaFree(dy); cudaFree(dx); cudaFree(dw); cudaFree(db);
 }
 
 void test_embed_rope_qkv() {
@@ -293,6 +406,36 @@ void test_embed_rope_qkv() {
         std::snprintf(name, sizeof name, "qkv epilogue %dx%d", gx, gy);
         verdict(name, rel_l2(g2, r2), 1e-3);
         if (!pad_zero) { std::printf("  padding columns not zero  FAIL\n"); ++g_fail; }
+        // the saturating fp16 stores (the V100 path) against the same reference
+        launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, 0, true);
+        CHECK(cudaDeviceSynchronize());
+        const auto q16 = host(q, (size_t) H * n * DP), k16 = host(k, (size_t) H * n * DP), v16 = host(v, (size_t) H * n * DP);
+        std::vector<double> g16, r16;
+        bool pad16 = true;
+        for (int t = 0; t < n; t += std::max(1, n / 20))
+            for (int h = 0; h < H; ++h) {
+                for (int d = 72; d < 80; ++d)
+                    pad16 &= __half2float(q16[((size_t) h * n + t) * DP + d]) == 0.f &&
+                             __half2float(v16[((size_t) h * n + t) * DP + d]) == 0.f;
+                for (int j = 0; j < 36; ++j) {
+                    const double c = tb[((size_t) t * 36 + j) * 2], s = tb[((size_t) t * 36 + j) * 2 + 1];
+                    for (int part = 0; part < 2; ++part) {
+                        const int base = part * E + h * D;
+                        const double a = gm[(size_t) t * 3 * E + base + j] + bq[base + j],
+                                     b = gm[(size_t) t * 3 * E + base + j + 36] + bq[base + j + 36];
+                        const auto& hv = part == 0 ? q16 : k16;
+                        r16.push_back(a * c - b * s); g16.push_back(__half2float(hv[((size_t) h * n + t) * DP + j]));
+                        r16.push_back(a * s + b * c); g16.push_back(__half2float(hv[((size_t) h * n + t) * DP + j + 36]));
+                    }
+                }
+                for (int d = 0; d < D; ++d) {
+                    r16.push_back(gm[(size_t) t * 3 * E + 2 * E + h * D + d] + bq[2 * E + h * D + d]);
+                    g16.push_back(__half2float(v16[((size_t) h * n + t) * DP + d]));
+                }
+            }
+        std::snprintf(name, sizeof name, "qkv epilogue fp16 %dx%d", gx, gy);
+        verdict(name, rel_l2(g16, r16), 1e-3);
+        if (!pad16) { std::printf("  padding columns not zero (fp16)  FAIL\n"); ++g_fail; }
         if (gx == 48) {
             const double ms = time_ms([&] { launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, 0); });
             std::printf("  bench qkv epilogue n=%d %9.1f us/call  %6.0f GB/s\n", n, ms * 1e3, (double) n * 3 * E * (4 + 2) / 1e9 / (ms * 1e-3));
@@ -321,12 +464,22 @@ void test_elementwise() {
     }
     verdict("bias + residual", rel_l2(a1, r1), 1e-6);
     verdict("bias + gelu (bf16 out)", rel_l2(a2, r2), 4e-3);
+    __nv_bfloat16* dy16 = dev_empty<__nv_bfloat16>((size_t) n * cols);
+    launch_bias_gelu(dg, db, dy16, n, cols, 0, true);
+    CHECK(cudaDeviceSynchronize());
+    std::vector<double> a16;
+    for (double v : host_f16(dy16, (size_t) n * cols)) a16.push_back(v);
+    verdict("bias + gelu (fp16 out)", rel_l2(a16, r2), 1e-3);
     const int big = 16384;
     std::vector<float> gb((size_t) big * cols, 1.f);
     float* dgb = dev(gb);
     __nv_bfloat16* dyb = dev_empty<__nv_bfloat16>((size_t) big * cols);
     const double ms = time_ms([&] { launch_bias_gelu(dgb, db, dyb, big, cols, 0); });
     std::printf("  bench bias+gelu n=%d x %d %9.1f us/call  %6.0f GB/s\n", big, cols, ms * 1e3, (double) big * cols * 6 / 1e9 / (ms * 1e-3));
+    const double ms16 = time_ms([&] { launch_bias_gelu(dgb, db, dyb, big, cols, 0, true); });
+    std::printf("  bench bias+gelu fp16 n=%d x %d %9.1f us/call  %6.0f GB/s\n", big, cols, ms16 * 1e3,
+                (double) big * cols * 6 / 1e9 / (ms16 * 1e-3));
+    cudaFree(dy16);
 }
 
 int run_encoder(const char* mmproj, const char* image) {
@@ -358,7 +511,7 @@ int run_encoder(const char* mmproj, const char* image) {
         if (k < ref.size() && ref[k].first == n && ref[k].second.size() == c) {
             std::vector<double> a(d, d + c), r(ref[k].second.begin(), ref[k].second.end());
             // after the first layers a bf16 rounding flip spreads; on a photo the reference's own runs differ by 1e-1 at the output
-            const double gate = n == "embed" ? 1e-6 : (n == "post_ln" || n == "out") ? 1e-1 : 3e-2;
+            const double gate = n == "embed" ? (encoder_fp16() ? 5e-3 : 1e-6) : (n == "post_ln" || n == "out") ? 1e-1 : 3e-2;
             char name[64];
             std::snprintf(name, sizeof name, "%s", n.c_str());
             if (n == "embed" || n.rfind("layer_out.", 0) == 0 && (n == "layer_out.0" || n == "layer_out.13" || n == "layer_out.26") || n == "post_ln" || n == "out")
@@ -495,6 +648,7 @@ int run_video(const char* model, const char* clip) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && !std::strcmp(argv[1], "kernels")) {
+        test_gemm16();
         test_layernorm();
         test_embed_rope_qkv();
         test_elementwise();

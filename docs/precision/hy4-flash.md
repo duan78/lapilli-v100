@@ -31,6 +31,13 @@ deterministic and runs once in the converter; `convert.py --verify` repeats it a
 | Vision encoder and projector | BF16 (convolutions and position table F32) | as stored |
 | DFly2 drafter | BF16 in the file; projections rounded as they load, the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0 (ggml's reference roundings; `kv_b` stays BF16), vectors widened to FP32; the drafts pick from the target's Q8_0 head through a 2-bit copy of its rows, the rows near the copy's best scored exactly | drafting only: cannot change output |
 
+(Lapilli) On a V100 the shared image encoder runs the vision tower in FP16: the staged BF16 matrices become FP16 bits in the
+weight image, the activation producers write saturating FP16, and the products take the fp16 tensor-core path (the
+`image_f16_v70` knob, the same one as the mistral5 vision path). The file's stored formats do not change. The quality of
+the FP16 path against the BF16 path (KLD, top-1, PPL ratio) is not measured yet — no model is available on this machine;
+the parity gates that bound it are the `vision_cuda_parity kernels` checks (every producer in both formats against a
+double reference, the products against a double reference built from each path's own inputs).
+
 The routed experts' weight RMS error is 0.081 in NVFP4 (the Q4_K_M test pack: 0.071 gate and up, 0.077 Q4_K down, 0.018 Q6_K
 down on 19 layers).
 

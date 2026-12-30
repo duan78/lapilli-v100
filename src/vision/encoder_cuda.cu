@@ -1,6 +1,9 @@
 // src/vision/encoder_cuda.cu - see basalt/vision/encoder_cuda.hpp.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/log.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
@@ -115,6 +118,10 @@ struct CudaEncoder::Impl {
     // stream through two device slots, each copied in while the layer before it runs: the region holds the weights before the
     // layers, two layers and the work buffers
     bool pool = false;
+    // The 16-bit weights and activations in fp16 rather than bf16: a V100's fp16 tensor cores multiply them, bf16
+    // falling back to the CUDA cores (the same `image_f16_v70` knob as the mistral5 vision path).  Decided in
+    // `stage`, before the image's matrices are converted in place; the kernels take the same flag.
+    bool f16_ = false;
     size_t o_layers = 0, layer_bytes = 0;      // the layers' first byte in the image, one layer's bytes
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t copied[2] = {}, done[2] = {};  // a slot's layer is in; the layer in a slot is spent
@@ -217,6 +224,19 @@ struct CudaEncoder::Impl {
         return true;
     }
 
+    // The image's bf16 matrix at `off` (count values, two bytes each) becomes fp16 bits, in place and before the
+    // first copy to the device: the pooled tower streams its layers from the image, so the conversion has to
+    // happen here, not on the device.
+    void to_fp16(size_t off, size_t count) {
+        uint16_t* d = (uint16_t*) (image + off);
+        for (size_t i = 0; i + 1 < count; i += 2) {
+            const uint32_t out = basalt::kernels::f16_from_bf16_two(((uint32_t) d[i]) | ((uint32_t) d[i + 1] << 16));
+            d[i] = (uint16_t) out;
+            d[i + 1] = (uint16_t) (out >> 16);
+        }
+        if (count & 1) d[count - 1] = basalt::kernels::f16_from_bf16(d[count - 1]);
+    }
+
     // the work buffers' sizes for `patches` patches, in placement order
     struct Work {
         size_t patches, x, g, act, rope, q, k, v, out, blas;
@@ -241,11 +261,13 @@ struct CudaEncoder::Impl {
                 up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
     }
 
-    // Y[M][N] = X[M][K] . W[N][K]^T
-    bool gemm_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
+    // Y[M][N] = X[M][K] . W[N][K]^T: the 16-bit inputs in the working format (`__nv_bfloat16*` pointers, fp16 bits
+    // when `f16_`).
+    bool gemm_16(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K) {
         const float one = 1.f, zero = 0.f;
-        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
-                        CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        const cublasDataType_t half = f16_ ? CUDA_R_16F : CUDA_R_16BF;
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &one, W, half, K, X, half, K, &zero, Y, CUDA_R_32F, N,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         return true;
     }
     bool gemm_f32(const float* X, const float* W, float* Y, int M, int N, int K) {
@@ -284,6 +306,7 @@ struct CudaEncoder::Impl {
     }
 
     bool stage(const Mmproj& m, bool pinned, std::string& e) {
+        f16_ = basalt::volta::card() && basalt::core::exp_flag("image_f16_v70", 1) != 0;
         const Hparams& h = m.hp();
         cls = m.find("v.class_embd") != nullptr;
         pool = m.find("mm.input_projection.weight") != nullptr;
@@ -407,6 +430,16 @@ struct CudaEncoder::Impl {
             b16(y.wup, p + "ffn_up.weight", (int64_t) F * E); b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
         }
         if (!ok) { e = er; release_image(); return false; }
+        if (f16_) {
+            to_fp16(o_wm0, (size_t) 4 * E * 4 * E);
+            to_fp16(o_wm2, (size_t) 4 * E * proj);
+            for (const LayerOff& y : LO) {
+                to_fp16(y.wqkv, (size_t) 3 * E * E);
+                to_fp16(y.wo, (size_t) E * E);
+                to_fp16(y.wup, (size_t) F * E);
+                to_fp16(y.wdown, (size_t) E * F);
+            }
+        }
         return true;
     }
 
@@ -489,6 +522,17 @@ struct CudaEncoder::Impl {
             b16(y.wup, p + "ffn_up.weight", (int64_t) F * E); b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
         }
         if (!ok) { e = er; release_image(); return false; }
+        if (f16_) {
+            to_fp16(o_wpatch16, (size_t) E * PV);
+            to_fp16(o_wm0, (size_t) 4 * E * 4 * E);
+            to_fp16(o_wm2, (size_t) 4 * E * proj);
+            for (const LayerOff& y : LO) {
+                to_fp16(y.wqkv, (size_t) 3 * E * E);
+                to_fp16(y.wo, (size_t) E * E);
+                to_fp16(y.wup, (size_t) F * E);
+                to_fp16(y.wdown, (size_t) E * F);
+            }
+        }
         return true;
     }
 
@@ -557,6 +601,16 @@ struct CudaEncoder::Impl {
             b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
         }
         if (!ok) { e = er; release_image(); return false; }
+        if (f16_) {
+            to_fp16(o_wpatch16, (size_t) E * PV);
+            to_fp16(o_wm2, (size_t) E * proj);
+            for (const LayerOff& y : LO) {
+                to_fp16(y.wqkv, (size_t) 3 * E * E);
+                to_fp16(y.wo, (size_t) E * E);
+                to_fp16(y.wup, (size_t) 2 * F * E);
+                to_fp16(y.wdown, (size_t) E * F);
+            }
+        }
         return true;
     }
 
@@ -698,7 +752,8 @@ struct CudaEncoder::Impl {
             else {
                 std::vector<__nv_bfloat16> b(count);
                 CK(basalt::core::device_copy(b.data(), dev, count * 2, cudaMemcpyDeviceToHost));
-                for (size_t i = 0; i < count; ++i) h[i] = __bfloat162float(b[i]);
+                for (size_t i = 0; i < count; ++i)
+                    h[i] = f16_ ? __half2float(__ushort_as_half(*(uint16_t*) &b[i])) : __bfloat162float(b[i]);
             }
             tap(name, h.data(), count);
             return true;
@@ -714,28 +769,28 @@ struct CudaEncoder::Impl {
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
         for (int l = 0; l < layers; ++l) {
             const Layer& y = L[l];
-            launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
-            if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
-            if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
-            else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
-            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
-            if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
+            launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream, f16_);
+            if (!gemm_16(act, y.wqkv, g, n, 3 * E, E)) return false;
+            if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream, f16_);
+            else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream, f16_);
+            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream, f16_);
+            if (!gemm_16(act, y.wo, g, n, E, E)) return false;
             launch_bias_residual(x, g, y.bo, n, E, stream);
             if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;
-            launch_layernorm(x, y.ln2w, y.ln2b, act, n, E, eps, stream);
-            if (!gemm_bf16(act, y.wup, g, n, F, E)) return false;
-            launch_bias_gelu(g, y.bup, act, n, F, stream);
-            if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
+            launch_layernorm(x, y.ln2w, y.ln2b, act, n, E, eps, stream, f16_);
+            if (!gemm_16(act, y.wup, g, n, F, E)) return false;
+            launch_bias_gelu(g, y.bup, act, n, F, stream, f16_);
+            if (!gemm_16(act, y.wdown, g, n, E, F)) return false;
             launch_bias_residual(x, g, y.bdown, n, E, stream);
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
-        if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream);
-        else launch_layernorm(x, postw, postb, act, n, E, eps, stream);
+        if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream, f16_);
+        else launch_layernorm(x, postw, postb, act, n, E, eps, stream, f16_);
         if (!host_tap("post_ln", act, (size_t) n * E, true)) return false;
-        if (!gemm_bf16(act, wm0, g, m, 4 * E, 4 * E)) return false;
-        if (hy4) launch_bias_gelu_erf(g, bm0, act, m, 4 * E, stream);
-        else launch_bias_gelu(g, bm0, act, m, 4 * E, stream);
-        if (!gemm_bf16(act, wm2, g, m, proj, 4 * E)) return false;
+        if (!gemm_16(act, wm0, g, m, 4 * E, 4 * E)) return false;
+        if (hy4) launch_bias_gelu_erf(g, bm0, act, m, 4 * E, stream, f16_);
+        else launch_bias_gelu(g, bm0, act, m, 4 * E, stream, f16_);
+        if (!gemm_16(act, wm2, g, m, proj, 4 * E)) return false;
         if (hy4) launch_bias_copy_lines(g, bm2, newline, d_out, m, proj, ow, stream);
         else launch_bias_copy(g, bm2, d_out, m, proj, stream);
         out.resize((size_t) out_rows * proj);
@@ -746,8 +801,8 @@ struct CudaEncoder::Impl {
         if (tap) tap("out", out.data(), out.size());
         return true;
     }
-    // The class-token tower on a picture at its own size: its bytes go to the device, which cuts them into normalised bf16
-    // patch rows; the sequence is the class token and the patches in merge order; every product runs a chunk of rows.
+    // The class-token tower on a picture at its own size: its bytes go to the device, which cuts them into normalised
+    // 16-bit patch rows; the sequence is the class token and the patches in merge order; every product runs a chunk of rows.
     bool run_cls(const Image& img, std::vector<float>& out, const TapFn& tap) {
         if (!arena || nmax <= 0 || img.w <= 0 || img.h <= 0 ||
             img.rgb.size() != (size_t) img.w * (size_t) img.h * 3) {
@@ -778,8 +833,8 @@ struct CudaEncoder::Impl {
         CK(cudaMemcpyAsync(d_patches, img.rgb.data(), img.rgb.size(), cudaMemcpyHostToDevice, stream));
         for (int r0 = 0; r0 < n; r0 += kChunkRows) {
             const int c = std::min(kChunkRows, n - r0);
-            launch_patch_rows(d_img, img.w, img.h, gx, patch, norm, act, r0, c, stream);
-            if (!gemm_bf16(act, wpatch16, x + (size_t) (1 + r0) * E, c, E, PV)) return false;
+            launch_patch_rows(d_img, img.w, img.h, gx, patch, norm, act, r0, c, stream, f16_);
+            if (!gemm_16(act, wpatch16, x + (size_t) (1 + r0) * E, c, E, PV)) return false;
         }
         launch_embed_cls(x, clsrow, pos, gx, gy, edge, E, stream);
         if (!host_tap("embed", x, (size_t) T * E)) return false;
@@ -791,20 +846,20 @@ struct CudaEncoder::Impl {
             const Layer& y = L[l];
             for (int r0 = 0; r0 < T; r0 += kChunkRows) {   // q, k and v of every row before any row's attention
                 const int c = std::min(kChunkRows, T - r0);
-                launch_layernorm(x + (size_t) r0 * E, y.ln1w, y.ln1b, act, c, E, eps, stream);
-                if (!gemm_bf16(act, y.wqkv, g, c, 3 * E, E)) return false;
-                launch_qkv_axial(g, y.bqkv, rope, qh, kh, vh, T, r0, c, stream);
+                launch_layernorm(x + (size_t) r0 * E, y.ln1w, y.ln1b, act, c, E, eps, stream, f16_);
+                if (!gemm_16(act, y.wqkv, g, c, 3 * E, E)) return false;
+                launch_qkv_axial(g, y.bqkv, rope, qh, kh, vh, T, r0, c, stream, f16_);
             }
             for (int r0 = 0; r0 < T; r0 += kChunkRows) {
                 const int c = std::min(kChunkRows, T - r0);
                 float* xr = x + (size_t) r0 * E;
-                launch_attention(qh, kh, vh, act, T, r0, r0 + c, D, scale_log2, stream);
-                if (!gemm_bf16(act, y.wo, g, c, E, E)) return false;
+                launch_attention(qh, kh, vh, act, T, r0, r0 + c, D, scale_log2, stream, f16_);
+                if (!gemm_16(act, y.wo, g, c, E, E)) return false;
                 launch_bias_scale_residual(xr, g, y.bo, y.ls1, c, E, stream);
-                launch_layernorm(xr, y.ln2w, y.ln2b, act, c, E, eps, stream);
-                if (!gemm_bf16(act, y.wup, g, c, F, E)) return false;
-                launch_bias_gelu_erf(g, y.bup, act, c, F, stream);
-                if (!gemm_bf16(act, y.wdown, g, c, E, F)) return false;
+                launch_layernorm(xr, y.ln2w, y.ln2b, act, c, E, eps, stream, f16_);
+                if (!gemm_16(act, y.wup, g, c, F, E)) return false;
+                launch_bias_gelu_erf(g, y.bup, act, c, F, stream, f16_);
+                if (!gemm_16(act, y.wdown, g, c, E, F)) return false;
                 launch_bias_scale_residual(xr, g, y.bdown, y.ls2, c, E, stream);
             }
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) T * E)) return false;
@@ -812,10 +867,10 @@ struct CudaEncoder::Impl {
         // a cell's four patch rows follow each other: the patches' rows are the merge products' [m][4E] input
         for (int c0 = 0; c0 < m; c0 += kChunkRows) {
             const int c = std::min(kChunkRows, m - c0);
-            launch_to_bf16(x + (size_t) (1 + 4 * c0) * E, act, (size_t) c * 4 * E, stream);
-            if (!gemm_bf16(act, wm0, g, c, 4 * E, 4 * E)) return false;
-            launch_bias_gelu_erf(g, bm0, act, c, 4 * E, stream);
-            if (!gemm_bf16(act, wm2, d_out + (size_t) c0 * proj, c, proj, 4 * E)) return false;
+            launch_to_16(x + (size_t) (1 + 4 * c0) * E, act, (size_t) c * 4 * E, stream, f16_);
+            if (!gemm_16(act, wm0, g, c, 4 * E, 4 * E)) return false;
+            launch_bias_gelu_erf(g, bm0, act, c, 4 * E, stream, f16_);
+            if (!gemm_16(act, wm2, d_out + (size_t) c0 * proj, c, proj, 4 * E)) return false;
         }
         out.resize((size_t) m * proj);
         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
@@ -825,8 +880,8 @@ struct CudaEncoder::Impl {
         if (tap) tap("out", out.data(), out.size());
         return true;
     }
-    // The pooled tower on a picture of whole cells: its bytes go to the device, which cuts them into bf16 patch rows in pool
-    // order; after the layers each cell's k * k rows (consecutive) become one.
+    // The pooled tower on a picture of whole cells: its bytes go to the device, which cuts them into 16-bit patch rows in
+    // pool order; after the layers each cell's k * k rows (consecutive) become one.
     bool run_pool(const Image& img, std::vector<float>& out, const TapFn& tap) {
         const int cell = patch * K, gx = img.w / patch, gy = img.h / patch, n = gx * gy, m = n / (K * K);
         if (img.w <= 0 || img.h <= 0 || img.w % cell || img.h % cell || img.rgb.size() != (size_t) img.w * img.h * 3 || n > nmax ||
@@ -844,15 +899,16 @@ struct CudaEncoder::Impl {
             else {
                 std::vector<__nv_bfloat16> b(count);
                 CK(basalt::core::device_copy(b.data(), dev, count * 2, cudaMemcpyDeviceToHost));
-                for (size_t i = 0; i < count; ++i) hbuf[i] = __bfloat162float(b[i]);
+                for (size_t i = 0; i < count; ++i)
+                    hbuf[i] = f16_ ? __half2float(__ushort_as_half(*(uint16_t*) &b[i])) : __bfloat162float(b[i]);
             }
             tap(name, hbuf.data(), count);
             return true;
         };
         const uint8_t* d_img = (const uint8_t*) d_patches;
         CK(cudaMemcpyAsync(d_patches, img.rgb.data(), img.rgb.size(), cudaMemcpyHostToDevice, stream));
-        launch_pool_patch_rows(d_img, img.w, gx, K, act, n, stream);
-        if (!gemm_bf16(act, wpatch16, x, n, E, PV)) return false;
+        launch_pool_patch_rows(d_img, img.w, gx, K, act, n, stream, f16_);
+        if (!gemm_16(act, wpatch16, x, n, E, PV)) return false;
         launch_pool_embed(x, pos, n, gx, K, tables, stream);
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         launch_rope_pool(rope, n, gx, K, theta, stream);
@@ -870,24 +926,24 @@ struct CudaEncoder::Impl {
         for (int l = 0; l < layers; ++l) {
             const Layer& y = L[l & 1];
             CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
-            launch_rmsnorm(x, y.ln1w, act, n, eps, stream);
-            if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
-            launch_qkv_normed(g, y.qn, y.kn, rope, qh, kh, vh, n, eps, stream);
-            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
-            if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
+            launch_rmsnorm(x, y.ln1w, act, n, eps, stream, f16_);
+            if (!gemm_16(act, y.wqkv, g, n, 3 * E, E)) return false;
+            launch_qkv_normed(g, y.qn, y.kn, rope, qh, kh, vh, n, eps, stream, f16_);
+            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream, f16_);
+            if (!gemm_16(act, y.wo, g, n, E, E)) return false;
             launch_norm_residual(x, g, y.apost, n, eps, stream);
-            launch_rmsnorm(x, y.ln2w, act, n, eps, stream);
-            if (!gemm_bf16(act, y.wup, g, n, 2 * F, E)) return false;
-            launch_gelu_gate(g, act, n, F, stream);
-            if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
+            launch_rmsnorm(x, y.ln2w, act, n, eps, stream, f16_);
+            if (!gemm_16(act, y.wup, g, n, 2 * F, E)) return false;
+            launch_gelu_gate(g, act, n, F, stream, f16_);
+            if (!gemm_16(act, y.wdown, g, n, E, F)) return false;
             launch_norm_residual(x, g, y.fpost, n, eps, stream);
             CK(cudaEventRecord(done[l & 1], stream));
             if (l + 2 < layers && !issue(l + 2)) return false;
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
-        launch_pool_finish(x, stdb, stds, act, m, K, eps, stream);
+        launch_pool_finish(x, stdb, stds, act, m, K, eps, stream, f16_);
         if (!host_tap("pooled", act, (size_t) m * E, true)) return false;
-        if (!gemm_bf16(act, wm2, d_out, m, proj, E)) return false;
+        if (!gemm_16(act, wm2, d_out, m, proj, E)) return false;
         out.resize((size_t) m * proj);
         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
