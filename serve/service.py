@@ -281,32 +281,56 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         try:
                             # a held-back tool argument can leave the stream silent for long: ping after a quiet spell
                             last_out = time.monotonic()
-                            for t in gen:
-                                if isinstance(ids, PromptText) and ids.n is not None and not pt_settled:
-                                    pt_settled = True
-                                    max_new, cap, budget, budget_ready = self._settle_text_cap(
-                                        ids, thinking, max_new, cap, n_pass0, budget, budget_ready, budget_asked)
-                                if thinking and not budget_ready and (not isinstance(ids, PromptText) or ids.n is not None):
-                                    budget = self.answer_budget(budget_req, max_new, budget)
-                                    budget_ready = True
-                                    # the pass the engine settled ends on the budget only if the budget is past its cap;
-                                    # a block dialect is still "between" before its thinking block opens (same rule as may_think)
-                                    capped = bool(budget) and may_think and budget - thought >= cap
-                                if t is None:               # heartbeat
-                                    if isinstance(ids, PromptText) and ids.n is not None and st.get("prompt_tokens") != ids.n:
-                                        with self.status_lock:  # the engine has counted the prompt
-                                            st.update(prompt_tokens=ids.n, max_tokens=max_new)
-                                    last_print = self._progress(last_print, st=st)
+                            def coalesce_window(evs):
+                                """A BT window's events as one per run of the same text kind: consecutive content,
+                                reasoning or tool_args pieces joined, so a window that stays in one kind goes out as
+                                a single event. Call events never join."""
+                                out = []
+                                for ev in evs:
+                                    if out and ev.kind == out[-1].kind and ev.kind in ("content", "reasoning", "tool_args") \
+                                            and ev.call is None and out[-1].call is None:
+                                        out[-1] = Event(ev.kind, out[-1].text + ev.text)
+                                    else:
+                                        out.append(ev)
+                                return out
+
+                            def settle(sink):
+                                """One _note and one progress check for what the tokens just fed produced."""
+                                self._note(n, sink, st, rate)
+                                if st.get("reused") is None:    # the prefix reuse, once the engine reports it
+                                    run_last = getattr(self.engine, "last", None)
+                                    if isinstance(run_last, dict) and run_last is not engine_last0 \
+                                            and run_last.get("reused") is not None:
+                                        with self.status_lock:
+                                            st["reused"] = min(int(run_last["reused"]), len(ids))
+                                return self._progress(last_print, st=st)
+
+                            def emit(sink, coalesce):
+                                """The events out together; a keep-alive when what was fed produced none."""
+                                nonlocal last_out
+                                for ev in (coalesce_window(sink) if coalesce else sink):
+                                    yield "event", ev
+                                if sink:
+                                    last_out = time.monotonic()
+                                elif time.monotonic() - last_out >= KEEPALIVE_S:
                                     last_out = time.monotonic()
                                     yield "ping", None
-                                    continue
+
+                            def feed(t, sink):
+                                """One token through the per-token work (detokenize, stop strings, tool markup, logprobs),
+                                appending its events to sink and yielding its logprobs at once. Returns True to end
+                                the pass; an end token adds nothing to sink, so what came before it still goes out."""
+                                nonlocal n, finish, raw_ids, seg, thinking_n, tail, answered, thought, over, looped, loop_reason
+                                nonlocal reopened, asked, resumed, ended_thinking, opens, forced_answer_lead, reopen_force
+                                nonlocal reopen_closes, thinking_closed, was_thinking, left_thinking, quoted, quoted_n, marker
+                                nonlocal closed_early, phase_stopped, force, wrap
                                 n += 1
                                 if t in self.stop_ids:
                                     if (parser.state == "reasoning" and not closed_early and not parser.buf
                                             and not detok.pending()):
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
-                                        break
+                                        return True
                                     if (force and not detok.pending()
                                             and ((self.dialect.thinks_in_blocks and not parser.buf
                                                   and parser.state in ("between", "content"))
@@ -315,7 +339,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                                           or parser.state == "header")))):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
-                                        break
+                                        return True
                                     if (parser.state == "content" and quoted_n < QUOTE_CONTINUE_MAX and not detok.pending()
                                             and not parser.buf.strip("\n") and ends_in_a_quote(parser)):
                                         # The marker is the text the model writes about, not the end of its turn: the
@@ -324,10 +348,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         n -= 1              # the end token is not part of the reply
                                         quoted, marker = True, self.tok.decode([t])
                                         quoted_n += 1
-                                        break
+                                        return True
                                     finish = "stop"
                                     raw_ids.append(t)
-                                    break
+                                    return True
                                 raw_ids.append(t)
                                 seg.append(t)
                                 watch.token(t, parser.state == "reasoning")
@@ -348,24 +372,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         and any(ev.kind == "tool_call" for ev in evs) else 0)
                                     for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=held):
                                         yield "logprobs", item
-                                self._note(n, evs, st, rate)
-                                if st.get("reused") is None:    # the prefix reuse, once the engine reports it
-                                    run_last = getattr(self.engine, "last", None)
-                                    if isinstance(run_last, dict) and run_last is not engine_last0 \
-                                            and run_last.get("reused") is not None:
-                                        with self.status_lock:
-                                            st["reused"] = min(int(run_last["reused"]), len(ids))
-                                last_print = self._progress(last_print, st=st)
-                                for ev in evs:
-                                    yield "event", ev
-                                if evs:
-                                    last_out = time.monotonic()
-                                elif time.monotonic() - last_out >= KEEPALIVE_S:
-                                    last_out = time.monotonic()
-                                    yield "ping", None
+                                sink.extend(evs)
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
-                                    break
+                                    return True
                                 think_stagnated = watch.stagnated(piece, parser.state == "reasoning",
                                                                   self.thinking_max_codeblocks)
                                 if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
@@ -373,7 +383,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     wrap = looped = True
                                     loop_reason = think_stagnated or f"repeated one token {watch.run_n} times"
                                     watch.reset_fences()
-                                    break
+                                    return True
                                 if reopen_force:
                                     if any(ev.kind in ("tool_start", "tool_call")
                                            or (ev.kind == "content" and (ev.text or "").strip()) for ev in evs):
@@ -384,7 +394,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         if left_thinking and not parser.buf and not detok.pending():
                                             force, reopen_force = reopen_force, None
                                             wrap = reopened = True   # a second thinking block with nothing said: close it, write the call
-                                            break
+                                            return True
                                         was_thinking = True
                                 if (thinking_closed and reopen_closes < 2 and parser.state == "reasoning"
                                         and not parser.buf and not detok.pending()
@@ -394,10 +404,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     loop_reason = "reopened after closing"
                                     forced_answer_lead = self.dialect.answer_lead_for(None)
                                     reopen_closes += 1
-                                    break
+                                    return True
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
-                                    break
+                                    return True
                                 if (phase_thinking and not phase_stopped and parser.state != "reasoning"
                                         and not (parser.state in UNOPENED and not thinking_n and not answered)
                                         and not parser.buf and not detok.pending()):
@@ -406,7 +416,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         phase_stopped = True
                                     elif n < max_new and not force:
                                         resumed = True  # no soft stop, end this pass at the phase boundary
-                                        break
+                                        return True
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # only at a clean point: no held tag or split character; a pass the budget caps
@@ -419,14 +429,14 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         )
                                         if capped or soft is None or live_room - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
                                             wrap = True
-                                            break
+                                            return True
                                         # the pass goes on past the budget: the engine stops at its own pace and the
                                         # tokens it still writes are kept, so the next pass extends what it holds
                                         soft.set()
                                         over = True
                                     elif over and thought >= budget + WRAP_SOFT_MAX and not parser.buf and not detok.pending():
                                         wrap = True     # the engine did not stop soon enough: the answer keeps its room
-                                        break
+                                        return True
                                 if live is not None:
                                     live.state = "thinking" if (
                                         parser.state == "reasoning"
@@ -436,7 +446,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                             soft.set()      # the close follows the engine's last token
                                         elif not parser.buf and not detok.pending():
                                             wrap = asked = True
-                                            break
+                                            return True
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
@@ -445,6 +455,44 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                                and parser.state == "between"))
                                           and not parser.buf and not detok.pending()):
                                         opens = True    # at a clean point right after the thinking
+                                        return True
+                                return False
+                            for item in gen:
+                                if isinstance(ids, PromptText) and ids.n is not None and not pt_settled:
+                                    pt_settled = True
+                                    max_new, cap, budget, budget_ready = self._settle_text_cap(
+                                        ids, thinking, max_new, cap, n_pass0, budget, budget_ready, budget_asked)
+                                if thinking and not budget_ready and (not isinstance(ids, PromptText) or ids.n is not None):
+                                    budget = self.answer_budget(budget_req, max_new, budget)
+                                    budget_ready = True
+                                    # the pass the engine settled ends on the budget only if the budget is past its cap;
+                                    # a block dialect is still "between" before its thinking block opens (same rule as may_think)
+                                    capped = bool(budget) and may_think and budget - thought >= cap
+                                if item is None:               # heartbeat
+                                    if isinstance(ids, PromptText) and ids.n is not None and st.get("prompt_tokens") != ids.n:
+                                        with self.status_lock:  # the engine has counted the prompt
+                                            st.update(prompt_tokens=ids.n, max_tokens=max_new)
+                                    last_print = self._progress(last_print, st=st)
+                                    last_out = time.monotonic()
+                                    yield "ping", None
+                                    continue
+                                if isinstance(item, list):     # a BT window: per-token work, one _note at its end
+                                    sink = []
+                                    broke = 0
+                                    for t in item:
+                                        broke = (yield from feed(t, sink))
+                                        if broke:
+                                            break
+                                    last_print = settle(sink)
+                                    yield from emit(sink, coalesce=True)
+                                    if broke:
+                                        break
+                                else:                          # a solo token: flush at once, as before
+                                    sink = []
+                                    broke = yield from feed(item, sink)
+                                    last_print = settle(sink)
+                                    yield from emit(sink, coalesce=False)
+                                    if broke:
                                         break
                             else:
                                 drained = True

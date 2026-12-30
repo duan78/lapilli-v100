@@ -11,6 +11,21 @@ from serve.engine.process import ProcessEngine
 from serve.tests import test_parallel
 
 
+def flat(gen):
+    """A generate() stream as ints: a batch slot's BT window arrives as one list, the solo path one int at a time.
+    Closing it closes the engine's generator, as closing the stream itself did."""
+    try:
+        for item in gen:
+            if isinstance(item, list):
+                yield from item
+            else:
+                yield item
+    finally:
+        close = getattr(gen, "close", None)
+        if close:
+            close()
+
+
 class ParallelSlots(test_parallel.ParallelCase):
     def test_left_alone_it_goes_on_in_the_slot_that_holds_it(self, respelled=False):
         """(Lapilli, v0.14) A request left alone as its neighbours end goes on from its own slot's state: the prompt and the answer so far are not
@@ -125,7 +140,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         prompts = [list(bytes([65 + i]) * 100) for i in range(4)]          # far under SHARED_HEAD_MIN
         outs = []
         for i in range(4):
-            outs.append([t for t in self.engine.generate_batched(prompts[i], 64, {}, cancel, stamps=stamps[i]) if t is not None])
+            outs.append([t for t in flat(self.engine.generate_batched(prompts[i], 64, {}, cancel, stamps=stamps[i])) if t is not None])
             self.assertIn("last_slot", stamps[i])
         first = [s["last_slot"][0] for s in stamps]
         self.assertEqual(sorted(first), [0, 1, 2, 3], first)
@@ -142,7 +157,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         blocker = threading.Thread(target=lambda: list(self.engine.generate(list(b"blocker LONGREPLY"), 200, {}, cancel)))
         blocker.start()
         time.sleep(0.05)
-        first = [t for t in self.engine.generate(a, 64, {}, cancel) if t is not None]
+        first = [t for t in flat(self.engine.generate(a, 64, {}, cancel)) if t is not None]
         blocker.join(30)
         deadline = time.time() + 10                     # a slot left at its stop token is freed at its BDONE
         while not any(self.engine.slot_held) and time.time() < deadline:
@@ -188,7 +203,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         self.start(2, continuous=True, slot_cache=True, multi=8)
         e = self.engine
         prompt = list(b"first turn")
-        reply = e.generate(prompt, 32, {}, threading.Event(), session="a")
+        reply = flat(e.generate(prompt, 32, {}, threading.Event(), session="a"))
         try:
             self.assertEqual([next(reply), next(reply)], list(b"ok"))
         finally:

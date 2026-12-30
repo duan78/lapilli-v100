@@ -98,7 +98,13 @@ class ServiceRaw:
                         drained = False
                         try:
                             last_out = time.monotonic()
-                            for t in gen:
+                            def flat():   # a batch slot's BT window arrives as one list; the raw path reads tokens one by one
+                                for item in gen:
+                                    if isinstance(item, list):
+                                        yield from item
+                                    else:
+                                        yield item
+                            for t in flat():
                                 if isinstance(ids, PromptText) and ids.max_new:
                                     max_new = ids.max_new
                                 if t is None:
