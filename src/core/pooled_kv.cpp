@@ -203,7 +203,7 @@ bool PooledKv::trim(int64_t positions, SharedKvPool& shared) {
             (void) cudaGetLastError();
             for (size_t j = 0; j < arrays_.size(); ++j)
                 if (arrays_[j]->reclaimable(want[j]) > 0) arrays_[j]->mark_unusable();
-            return;
+            return false;   // nothing trimmed: the sync failed before any release
         }
         idle = true;
         break;
