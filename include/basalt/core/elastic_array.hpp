@@ -29,7 +29,11 @@ public:
     /// With an active `reservoir` (a held KV floor) the new bytes are backed by its pages, one granule each: the floor's free
     /// pages first (no device memory is asked for), new ones above it (those need `keep_free` left free). An array that
     /// has backing keeps the source of its first bytes (the reservoir, or its own mappings) until a trim leaves it none.
-    bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr);
+    /// With `sync` false the zeroing is only queued on `stream` and `backed()` advances anyway: the caller owes one
+    /// `cudaStreamSynchronize(stream)` before any other stream reads the new bytes, and marks the array unusable
+    /// (mark_unusable) when that wait fails.
+    bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr, KvReservoir* reservoir = nullptr,
+                bool sync = true);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
     uint64_t growth(uint64_t bytes) const;
     /// The device bytes ensure(bytes) backs from nothing (its rounding included), whatever is backed now; 0 for a plain
@@ -38,11 +42,15 @@ public:
     /// Gives back the whole allocations that lie past `bytes` (the device is synchronised first); the address range stays.
     /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
     /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).
-    void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
+    /// With `idle` true the caller has already synchronised the device and the internal wait is skipped.
+    void trim(uint64_t bytes, KvReservoir* reservoir = nullptr, bool idle = false);
     /// The device bytes trim(bytes) would release (0 for a plain or unusable array).
     uint64_t reclaimable(uint64_t bytes = 0) const;
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
+    /// Marks the array unusable: a deferred ensure's zeroing could not be confirmed. The mapped bytes stay mapped and
+    /// recorded, and are not grown or trimmed again.
+    void mark_unusable() { unusable_ = true; }
     /// The last ensure failed only because the device lacked the memory (nothing was mapped).
     bool out_of_memory() const { return out_of_memory_; }
     uint8_t* data() const { return base_; }
@@ -52,7 +60,7 @@ public:
     bool plain() const { return plain_; }
 
 private:
-    bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir);
+    bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir, bool sync);
     struct Extent {
         uint64_t off, bytes;
         unsigned long long handle;

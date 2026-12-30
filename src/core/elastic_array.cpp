@@ -13,9 +13,11 @@
 namespace basalt::core {
 
 namespace {
-// The new bytes are zero before any other stream can read them.
-bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = nullptr) {
+// The new bytes are zero before any other stream can read them, once the stream has been waited for. With `sync`
+// false the zeroing is only queued and the caller waits for the stream once, after its last ensure.
+bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = nullptr, bool sync = true) {
     const cudaError_t clear = cudaMemsetAsync(data, 0, bytes, stream);
+    if (!sync) { idle = true; return clear == cudaSuccess; }   // queued: an enqueue failure leaves nothing to undo
     idle = cudaStreamSynchronize(stream) == cudaSuccess;
     return clear == cudaSuccess && idle;
 }
@@ -117,7 +119,8 @@ uint64_t ElasticArray::growth(uint64_t bytes) const {
     return target > backed_ ? target - backed_ : 0;
 }
 
-bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir) {
+bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir,
+                          bool sync) {
     out_of_memory_ = false;
     if (unusable_) {
         err = "the array's backing is uncertain";
@@ -135,7 +138,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     // the first extent decides where the array's pages come from until it holds none again: its extents are all the
     // reservoir's one-granule pages or all its own mappings
     if (extents_.empty()) reservoir_ = reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
-    if (reservoir_) return ensure_paged(n, keep_free, err, stream, *reservoir_);
+    if (reservoir_) return ensure_paged(n, keep_free, err, stream, *reservoir_, sync);
     if (keep_free > 0) {
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -177,7 +180,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
         done += chunk;
     }
     bool idle = false;
-    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
+    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream, sync)) {
         if (!idle) unusable_ = true;
         else undo();
         err = "cannot initialize the array's new backing";
@@ -187,7 +190,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     return true;
 }
 
-bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& res) {
+bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& res, bool sync) {
     const uint64_t pages = n / gran_;
     if (keep_free > 0) {   // only the pages the floor cannot give are new device memory
         const uint64_t fresh = pages > res.free_pages() ? (pages - res.free_pages()) * gran_ : 0;
@@ -234,7 +237,7 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
         extents_.push_back({start + i * gran_, gran_, h});
     }
     bool idle = false;
-    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
+    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream, sync)) {
         if (!idle) unusable_ = true;   // work may still touch the pages: they stay mapped and recorded
         else undo();
         err = "cannot initialize the array's new backing";
@@ -251,10 +254,10 @@ uint64_t ElasticArray::reclaimable(uint64_t bytes) const {
     return freed;
 }
 
-void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
+void ElasticArray::trim(uint64_t bytes, KvReservoir*, bool idle) {
     if (unusable_ || plain_ || !base_ || extents_.empty() || extents_.back().off < bytes) return;
     const OnDevice on_device(device_);
-    if (cudaDeviceSynchronize() != cudaSuccess) {   // a reader may still use what would go
+    if (!idle && cudaDeviceSynchronize() != cudaSuccess) {   // a reader may still use what would go
         unusable_ = true;
         return;
     }

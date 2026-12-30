@@ -148,11 +148,24 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     uint64_t got = 0;
     bool ok = true;
     size_t done = 0;   // the caches this call grew whole
+    std::vector<uint64_t> before;
+    before.reserve(arrays_.size());
     for (; done < arrays_.size(); ++done) {
-        const uint64_t before = arrays_[done]->backed();
-        ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir);
-        got += arrays_[done]->backed() - before;
+        before.push_back(arrays_[done]->backed());
+        ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream,
+                                   &shared.reservoir, /*sync=*/false);
+        got += arrays_[done]->backed() - before.back();
         if (!ok) break;
+    }
+    if (ok && got > 0 && cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) {
+        // The zeroing of the new bytes is unconfirmed: they stay mapped and recorded, and the arrays that grew are
+        // not grown or trimmed again (a failed memset may have left them as they were).
+        (void) cudaGetLastError();
+        for (size_t i = 0; i < done; ++i)
+            if (arrays_[i]->backed() > before[i]) arrays_[i]->mark_unusable();
+        if (got + extra < grow) shared.pool.give(grow - got - extra);
+        err = "the KV cells' new backing could not be confirmed zeroed";
+        return false;
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
     if (!ok) {
@@ -178,10 +191,27 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     if (arrays_.empty() || positions >= backed_) return;
     if (positions < 0) positions = 0;
     const std::lock_guard<std::mutex> lk(shared.mu);
+    std::vector<uint64_t> want;
+    want.reserve(arrays_.size());
+    for (size_t i = 0; i < arrays_.size(); ++i) want.push_back(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
+    // One device sync for every array that gives back something: nothing can be reading what any of them releases.
+    // (A sync that fails leaves the releasing arrays unusable, as ElasticArray::trim did per array.)
+    bool idle = false;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (arrays_[i]->reclaimable(want[i]) == 0) continue;
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            for (size_t j = 0; j < arrays_.size(); ++j)
+                if (arrays_[j]->reclaimable(want[j]) > 0) arrays_[j]->mark_unusable();
+            return;
+        }
+        idle = true;
+        break;
+    }
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
         const uint64_t before = arrays_[i]->backed();
-        arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), &shared.reservoir);
+        arrays_[i]->trim(want[i], &shared.reservoir, idle);
         freed += before - arrays_[i]->backed();
     }
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
