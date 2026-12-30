@@ -172,7 +172,26 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             by_cache(pieces_[i]);
         }
     };
-    for (int buf = 0; buf < kDepth; ++buf) submit(buf);
+    // The initial fill in one submission: one request per buffer, the first pieces. Accepted requests take their
+    // buffers; the rest of the batch goes through the file cache, as a failed submit does (the wait loop below
+    // refills each freed buffer on its own).
+    {
+        const size_t first = next;
+        std::vector<platform::ReadRequest> batch;
+        batch.reserve((size_t) kDepth);
+        while ((int) batch.size() < kDepth && next < pieces_.size()) {
+            const Piece& pc = pieces_[next++];
+            batch.push_back(platform::ReadRequest{pc.at, pc.direct ? pc.dst : stage_ + (size_t) batch.size() * kStage,
+                                                  pc.length, (uint64_t) batch.size()});
+        }
+        const size_t accepted = direct_.submit_batch(batch.data(), batch.size(), err);
+        for (size_t b = 0; b < accepted; ++b) {
+            piece_of[b] = (int) (first + b);
+            active[b] = true;
+        }
+        in_flight = (int) accepted;
+        for (size_t b = accepted; b < batch.size(); ++b) by_cache(pieces_[first + b]);
+    }
     platform::Completion done[kDepth];
     while (in_flight > 0) {
         const int n = direct_.wait(done, kDepth, -1);

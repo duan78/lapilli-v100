@@ -15,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -254,6 +255,13 @@ struct PleReader::Impl {
     std::vector<Sent> sending;            // the worker's batch of slots being submitted
     std::vector<platform::ReadRequest> batch_reqs;
     std::vector<size_t> batch_idx;
+    std::optional<platform::MappedFile> view;   // fetch()'s view of the table, opened once and kept until close()
+    std::mutex fetch_mu;                        // one fetch at a time: the pool serves one fetch
+    std::mutex pool_mu;
+    std::condition_variable pool_cv;
+    std::deque<std::function<void()>> pool_tasks;
+    std::vector<std::thread> pool;
+    bool pool_stop = false;
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
     /// Tells collectors that a ticket may have completed or the reader failed (`mu` held or not).
@@ -528,6 +536,43 @@ struct PleReader::Impl {
         }
     }
 
+    // A fetch's ranges, brought by a persistent pool instead of threads spawned per fetch. Started lazily by the
+    // first fetch that takes the view path (so direct mode pays nothing); stopped by close() before the view goes.
+    void pool_worker() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lk(pool_mu);
+                pool_cv.wait(lk, [&] { return pool_stop || !pool_tasks.empty(); });
+                if (pool_tasks.empty()) return;   // pool_stop, and nothing queued
+                task = std::move(pool_tasks.front());
+                pool_tasks.pop_front();
+            }
+            task();
+        }
+    }
+    void start_pool() {
+        if (!pool.empty()) return;
+        try {
+            pool.reserve(7);
+            for (int t = 0; t < 7; ++t) pool.emplace_back([this] { pool_worker(); });
+        } catch (const std::exception&) {
+            stop_pool();   // join what started
+            throw;
+        }
+    }
+    void stop_pool() {
+        if (pool.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(pool_mu);
+            pool_stop = true;
+        }
+        pool_cv.notify_all();
+        for (std::thread& t : pool) t.join();
+        pool.clear();
+        pool_stop = false;
+    }
+
 };
 
 PleReader::PleReader() : impl_(new Impl) {}
@@ -607,6 +652,11 @@ bool PleReader::open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err,
 
 void PleReader::close() {
     Impl& m = *impl_;
+    {
+        std::lock_guard<std::mutex> lk(m.fetch_mu);   // a fetch in flight finishes before its pool is stopped
+        m.stop_pool();
+        m.view.reset();
+    }
     if (m.worker.joinable()) {
         {
             std::lock_guard<std::mutex> lk(m.mu);
@@ -840,13 +890,15 @@ bool PleReader::fetch(const uint32_t* rows, size_t n, uint8_t* out_raw, std::str
         return true;
     };
     if (miss.size() < kMany) return miss.empty() || one_by_one();
-    std::string why;
-    const std::optional<platform::MappedFile> view =
-        platform::MappedFile::open_ro(m.path, &why, platform::MapOptions{m.table_offset, m.n_rows * rb, true});
-    if (!view) return one_by_one();
+    std::lock_guard<std::mutex> fetch_lock(m.fetch_mu);   // one fetch at a time: the pool serves one fetch
+    if (!m.view) {
+        std::string why;
+        m.view = platform::MappedFile::open_ro(m.path, &why, platform::MapOptions{m.table_offset, m.n_rows * rb, true});
+        if (!m.view) return one_by_one();
+    }
     // In the table's order: a thread's batches hold rows of one page together, and no page goes to two threads.
     std::sort(miss.begin(), miss.end(), [](const Miss& a, const Miss& b) { return a.at < b.at; });
-    const uint8_t* const base = view->data();
+    const uint8_t* const base = m.view->data();
     const auto page_of = [&](size_t k) { return (uintptr_t) (base + miss[k].at) / PAGE; };
     constexpr size_t kThreads = 8, kBatch = 64;
     std::vector<size_t> cut{0};
@@ -881,14 +933,48 @@ bool PleReader::fetch(const uint32_t* rows, size_t n, uint8_t* out_raw, std::str
         pages += mine;
     };
     const double t0 = now_us();
-    std::vector<std::thread> th;
-    for (size_t t = 1; t < kThreads; ++t)
-        if (cut[t + 1] > cut[t]) {
-            try { th.emplace_back(bring, cut[t], cut[t + 1]); }
-            catch (const std::exception&) { bring(cut[t], cut[t + 1]); }
+    // The pool brings the ranges past the first; the caller brings its own. A fetch that cannot start the pool
+    // brings every range itself.
+    struct FetchState {
+        std::mutex mu;
+        std::condition_variable cv;
+        size_t pending = 0;
+    };
+    auto state = std::make_shared<FetchState>();
+    const auto counted = [&](size_t a, size_t b) {
+        bring(a, b);
+        {
+            std::lock_guard<std::mutex> lk(state->mu);
+            if (--state->pending == 0) state->cv.notify_all();
         }
-    bring(cut[0], cut[1]);
-    for (std::thread& t : th) t.join();
+    };
+    bool pooled = true;
+    try {
+        m.start_pool();
+    } catch (const std::exception&) {
+        pooled = false;
+    }
+    if (!pooled) {
+        for (size_t t = 0; t < kThreads; ++t)
+            if (cut[t + 1] > cut[t]) bring(cut[t], cut[t + 1]);
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(m.pool_mu);
+            for (size_t t = 1; t < kThreads; ++t) {
+                if (cut[t + 1] > cut[t]) {
+                    ++state->pending;
+                    const size_t a = cut[t], b = cut[t + 1];
+                    m.pool_tasks.emplace_back([&counted, a, b] { counted(a, b); });
+                }
+            }
+        }
+        m.pool_cv.notify_all();
+        bring(cut[0], cut[1]);
+        if (state->pending > 0) {
+            std::unique_lock<std::mutex> lk(state->mu);
+            state->cv.wait(lk, [&] { return state->pending == 0; });
+        }
+    }
     if (failed) { err = "PleReader: a table read failed"; return false; }
     std::lock_guard<std::mutex> lk(m.mu);
     for (const Miss& x : miss) m.cache.insert(rows[x.i], out_raw + x.i * rb);
