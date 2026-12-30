@@ -2,6 +2,7 @@
 // the keys of 4 positions, the rotation of the indexer's heads, the relu score of every pooled key and the selection of
 // the best pools.
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "basalt/kernels/mma884.cuh"          // (Lapilli) the V100's own m8n8k4 tensor-core instruction
 #include "basalt/kernels/volta_compat.cuh"   // (Lapilli) the V100's equivalents of mma.sync, ldmatrix, the L2 prefetch
 #include "basalt/kernels/volta_card.hpp"
 #include "basalt/kernels/volta_never.hpp"
@@ -276,6 +277,11 @@ __global__ void __launch_bounds__(BR * 32, BR == 8 ? 2 : 1) scores_mma_tiled_ker
     }
 }
 
+// (Lapilli) One row, 16 heads x dim 128, on the V100's own m8n8k4 (mma884.cuh) instead of the shuffle+FMA emulation
+// behind mma.m16n8k16 on a V100.  A warp takes 16 pooled keys and all 16 heads: the four products of one mma cover
+// the two head halves and the two pool halves, and the fp32 query is split into a high fp16 half and a low fp16
+// residual, each accumulated in its own fp32 accumulator per (head, pool) cell and combined once at the end -
+// the tiled kernel's separation, on real tensor cores.
 __global__ void __launch_bounds__(128) scores_mma_1row_kernel(const float* __restrict__ q, const float* __restrict__ w,
                                                               const __half* __restrict__ pooled, const int32_t* __restrict__ meta,
                                                               int p_blk, int stride, float* __restrict__ scores) {
@@ -286,45 +292,63 @@ __global__ void __launch_bounds__(128) scores_mma_1row_kernel(const float* __res
     w += (size_t) row * 16;
     scores += (size_t) row * stride;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    uint32_t qh[8][4], ql[8][4];
+    const int p = (lane % 16) / 4;                  // this lane's product (mma884.cuh)
+    const int ab = (lane & 3) + 4 * (lane >> 4);    // its A row / B column in the 8x8 tile
+    const int head_tile = p & 1, pool_tile = p >> 1;  // products 0,2: heads 0..7; 1,3: heads 8..15; 2,3: pools 8..15
+    const int per_warp = p_blk >> 2;
+    __shared__ __align__(16) __half sK[4][16][128];   // the block's four warps' pool tiles
+    for (int nt = 0; nt < (per_warp >> 4); ++nt) {
+        const int base = blk_p0 + warp * per_warp + nt * 16 + pool_tile * 8;
+        // stage this warp's 16 pools once (clamped at the row's end): the products sharing a pool half read the
+        // same keys, and a shared row's stride (128 halves) keeps the fragment loads bank-conflict free
+        const int wbase = blk_p0 + warp * per_warp + nt * 16;
 #pragma unroll
-    for (int ks = 0; ks < 8; ++ks)
+        for (int idx = lane; idx < 16 * 32; idx += 32) {
+            const int pool = idx >> 5, c = idx & 31, src = wbase + pool;
+            *reinterpret_cast<uint2*>(&sK[warp][pool][c * 4]) =
+                *reinterpret_cast<const uint2*>(pooled + (size_t) min(src, n_pool - 1) * 128 + c * 4);
+        }
+        __syncwarp();
+        float ch[8] = {}, cl[8] = {};   // high and low halves, kept apart until the end
+        const float* qr = q + (size_t) (head_tile * 8 + ab) * 128;
+        const __half2* kr = reinterpret_cast<const __half2*>(&sK[warp][ab + pool_tile * 8]);
+#pragma unroll
+        for (int ks = 0; ks < 32; ++ks) {
+            const float4 v = *reinterpret_cast<const float4*>(qr + ks * 4);
+            const __half2 h0 = __floats2half2_rn(v.x, v.y), h1 = __floats2half2_rn(v.z, v.w);
+            const float2 hf0 = __half22float2(h0), hf1 = __half22float2(h1);
+            const __half2 l0 = __floats2half2_rn(v.x - hf0.x, v.y - hf0.y), l1 = __floats2half2_rn(v.z - hf1.x, v.w - hf1.y);
+            const uint2 bb = *reinterpret_cast<const uint2*>(&kr[ks * 2]);
+            basalt::kernels::mma884(ch, *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1), bb.x, bb.y);
+            basalt::kernels::mma884(cl, *reinterpret_cast<const uint32_t*>(&l0), *reinterpret_cast<const uint32_t*>(&l1), bb.x, bb.y);
+        }
+        __syncwarp();   // the next iteration's staging may overwrite this warp's tile
+        // combine, relu and weight by the head; accumulator i is cell (r, c) of this product's 8x8 tile, so the
+        // pair (i, i + 2) shares a pool and holds heads r and r + 2
+        float s[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int r = (lane >> 2) + (j & 1) * 8, c = ks * 16 + (lane & 3) * 2 + (j >> 1) * 8;
-            const float2 v = *reinterpret_cast<const float2*>(q + r * 128 + c);
-            const __half2 h = __floats2half2_rn(v.x, v.y);
-            const float2 hf = __half22float2(h);
-            const __half2 l = __floats2half2_rn(v.x - hf.x, v.y - hf.y);
-            qh[ks][j] = *reinterpret_cast<const uint32_t*>(&h);
-            ql[ks][j] = *reinterpret_cast<const uint32_t*>(&l);
+            const int r = (lane & 1) + 4 * (lane >> 4), i0 = (j & 1) + 4 * (j >> 1);
+            s[j] = w[head_tile * 8 + r] * fmaxf(ch[i0] + cl[i0], 0.f) +
+                   w[head_tile * 8 + r + 2] * fmaxf(ch[i0 + 2] + cl[i0 + 2], 0.f);
         }
-    const float wr0 = w[lane >> 2], wr1 = w[(lane >> 2) + 8];
-    const int per_warp = p_blk >> 2;
-    const int base = blk_p0 + warp * per_warp;
-    for (int nt = 0; nt < (per_warp >> 3); ++nt) {
-        const int p0 = base + nt * 8;
-        if (p0 >= n_pool) break;
-        const int pn = min(p0 + (lane >> 2), n_pool - 1);
-        const uint32_t* kr = reinterpret_cast<const uint32_t*>(pooled + (size_t) pn * 128);
-        float c[4] = {0.f, 0.f, 0.f, 0.f};
+        // the four lanes of a half of the product hold the same pools: reduce over the 8 lanes of the product,
+        // then over the two head halves of this pool half (products 0 and 1, or 2 and 3), so the score holds all 16 heads
+        const unsigned mask = (0xFu << (4 * p)) | (0xFu << (4 * p + 16));
 #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const uint32_t b0 = kr[ks * 8 + (lane & 3)], b1 = kr[ks * 8 + 4 + (lane & 3)];
-            mma_f16(c, qh[ks], b0, b1);
-            mma_f16(c, ql[ks], b0, b1);
+        for (int j = 0; j < 4; ++j) {
+            s[j] += __shfl_xor_sync(mask, s[j], 1);
+            s[j] += __shfl_xor_sync(mask, s[j], 16);
         }
-        float v0 = wr0 * fmaxf(c[0], 0.f) + wr1 * fmaxf(c[2], 0.f);
-        float v1 = wr0 * fmaxf(c[1], 0.f) + wr1 * fmaxf(c[3], 0.f);
+        const unsigned halves = pool_tile ? 0xFFu << 8 : 0xFFu;
 #pragma unroll
-        for (int o = 4; o < 32; o <<= 1) {
-            v0 += __shfl_xor_sync(0xffffffffu, v0, o);
-            v1 += __shfl_xor_sync(0xffffffffu, v1, o);
-        }
-        if (lane < 4) {
-            const int p = p0 + lane * 2;
-            if (p < n_pool) scores[p] = v0;
-            if (p + 1 < n_pool) scores[p + 1] = v1;
+        for (int j = 0; j < 4; ++j) s[j] += __shfl_xor_sync(halves, s[j], 4);
+        if ((lane & 1) == 0 && (lane >> 4) == 0 && (p & 1) == 0) {   // one writer per set of four pools
+            const int c0 = (lane & 2);
+            for (int j = 0; j < 4; ++j) {
+                const int pool = base + c0 + (j & 1) + 4 * (j >> 1);
+                if (pool < n_pool) scores[pool] = s[j];
+            }
         }
     }
 }
