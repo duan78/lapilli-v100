@@ -499,6 +499,7 @@ class EngineBatch:
                         clock.window(len(tokens))           # a window with tokens: genuine progress
                         self._count_window(len(tokens))
                         lps, slot_lp[:] = list(slot_lp), []
+                        window = []                               # the window's tokens, out together
                         for k, t in enumerate(int(x) for x in tokens):   # a window's tokens for this slot, in order
                             t = logprob_token(t, lps[k] if k < len(lps) else None)
                             out.append(t)
@@ -507,7 +508,9 @@ class EngineBatch:
                                     self._send(f"BSTOP {slot} {rid}")
                                     stop_sent = True
                                 continue
-                            yield t
+                            window.append(t)
+                        if window:
+                            yield window
                         if not going_solo and not stop_sent and not cancel.is_set() and \
                                 self._may_go_solo(cap_limit - len(out), solo_again, embeddings):
                             self._send(f"BSTOP {slot} {rid}")   # alone now: continue solo
