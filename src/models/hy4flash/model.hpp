@@ -42,6 +42,8 @@ struct DevTensor {
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 3;
 constexpr int kMaxWindow = 8;   // rows of a session's own decode window, and of a product's tile
+constexpr int kHistoryCap = 4096;   // the widest penalty history (the serve layer's penalty window cap): a draw's
+                                    // history buffer grows geometrically up to kMaxWindow * kHistoryCap ints
 /// What a card's KV pool leaves beside the reserve: the kernel modules and graphs still to load (512 MiB) and a prompt
 /// chunk's buffers (1 GiB).
 constexpr uint64_t kPoolKeep = (512ull << 20) + (1ull << 30);
