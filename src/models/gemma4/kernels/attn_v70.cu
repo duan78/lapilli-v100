@@ -11,6 +11,7 @@
 #include "attn_v70.hpp"
 
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/func_attr.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -270,7 +271,7 @@ void launch_prompt(const PromptV70& a, int rows, cudaStream_t st, KvStrides p) {
     using C = PromptCfg<HD>;
     const int PB = C::ROWS / (a.n_head / a.n_kv);
     const auto kernel = p.cs || p.vcs ? prompt_v70_kernel<HD, true> : prompt_v70_kernel<HD, false>;   // (v0.13)
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(typename C::Smem));
+    basalt::kernels::opt_in_smem((const void*) kernel, sizeof(typename C::Smem), "attn prompt (V100)");
     kernel<<<dim3((unsigned) ((rows + PB - 1) / PB), (unsigned) a.n_kv), C::NTH, sizeof(typename C::Smem), st>>>(a, rows, p);
 }
 
@@ -591,7 +592,7 @@ void launch_decode(const DecodeV70& a, int rows, int splits, cudaStream_t st, Kv
     using C = DecCfg<HD, ONE>;
     const int M = rows * (a.n_head / a.n_kv);
     const auto kernel = p.cs || p.vcs ? decode_v70_kernel<HD, ONE, true> : decode_v70_kernel<HD, ONE, false>;   // (v0.13)
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(typename C::Smem));
+    basalt::kernels::opt_in_smem((const void*) kernel, sizeof(typename C::Smem), "attn decode (V100)");
     kernel<<<dim3((unsigned) splits, (unsigned) a.n_kv, (unsigned) ((M + 15) / 16)), C::NTH, sizeof(typename C::Smem), st>>>(
         a, rows, splits, p);
 }

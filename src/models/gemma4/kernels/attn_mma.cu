@@ -15,6 +15,7 @@
 // values derives K = rope(V * k_norm) there). The softmax is online, in fp32, base 2.
 #include "attn_split.cuh"
 #include "attn_v70.hpp"   // (Lapilli, V100) the same attention on Volta's own tensor cores
+#include "basalt/kernels/func_attr.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/volta_compat.cuh"   // (Lapilli) the V100's ldmatrix, mma.sync and cp.async
 #include "basalt/models/gemma4/kernels.hpp"
@@ -411,7 +412,7 @@ void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     const bool direct = a.kv_type == KvType::F16 && !a.sh.one;
     const size_t smem = C::smem(raw_stage, direct, DEC && !direct && a.sh.one);
     const auto run = [&](auto kernel) {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        basalt::kernels::opt_in_smem((const void*) kernel, smem, "attn_mma");
         bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
     };
     if (direct) run(attn_mma_kernel<HD, RG, NS, DEC, true>);
