@@ -105,7 +105,7 @@ public:
 
     /// Read with no ticket in flight (the worker updates these while reads are outstanding; with the keep-alive
     /// on it may also be counting a keep-alive read - `snapshot` takes a consistent copy).
-    const ReaderStats& stats() const;
+    ReaderStats stats() const;
     ReaderStats snapshot() const;
     void reset_stats();
     uint64_t cache_capacity() const;

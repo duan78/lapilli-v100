@@ -971,7 +971,7 @@ void PleReader::set_injected_delay_us(double delay_us) {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->delay_us = delay_us < 0 ? 0 : delay_us;
 }
-const ReaderStats& PleReader::stats() const { return impl_->stats; }
+ReaderStats PleReader::stats() const { return impl_->stats; }
 ReaderStats PleReader::snapshot() const {
     Impl& m = *impl_;
     std::lock_guard<std::mutex> lk(m.mu);

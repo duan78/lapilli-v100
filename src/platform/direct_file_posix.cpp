@@ -226,6 +226,8 @@ struct DirectFile::Impl {
             ssize_t r;
             do { r = ::read(evfd, &cnt, sizeof cnt); } while (r < 0 && errno == EINTR);
             if (r == (ssize_t) sizeof cnt && cnt > 0) {
+                // One WAKE per wake() call, as direct_file.hpp promises: the eventfd count is the number of
+                // wake()s since the last drain, and reading it consumes them all at once.
                 for (uint64_t i = 0; i < cnt; ++i)
                     ready.push_back(Completion{DirectFile::WAKE_TAG, 0, true, 0});
             }
@@ -377,9 +379,9 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     impl_->no_buffering = true;
     impl_->writable = false;
     impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (impl_->fd < 0 && errno == EINVAL) {
-        // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
-        // to buffered reads and report bypasses_cache() == false.
+    if (impl_->fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM)) {
+        // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL,
+        // EOPNOTSUPP or EPERM: fall back to buffered reads and report bypasses_cache() == false.
         impl_->no_buffering = false;
         impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     }
@@ -407,7 +409,7 @@ bool DirectFile::create_rw_body(const std::string& path, std::string& err, int w
     impl_->no_buffering = true;
     const int flags = O_RDWR | O_CREAT | (exclusive ? O_EXCL : O_TRUNC) | O_CLOEXEC | O_DIRECT;
     impl_->fd = ::open(path.c_str(), flags, 0600);
-    if (impl_->fd < 0 && errno == EINVAL) {
+    if (impl_->fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM)) {
         impl_->no_buffering = false;
         impl_->fd = ::open(path.c_str(), flags & ~O_DIRECT, 0600);
     }
