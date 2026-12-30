@@ -30,7 +30,7 @@ __device__ __forceinline__ float load_idx_k_elem(const uint8_t* cache, size_t ce
     return kE2M1[nib] * sc;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if BASALT_CUDA_CC < 80
 // Fast shared-Q, warp-per-key Lightning Indexer scorer for idx_dim == 128 && idx_heads <= 64 (pre-Ampere fallback).
 __global__ void dsa_indexer_score_fast128_kernel(const float* __restrict__ iq, const float* __restrict__ iweights,
                                                  const uint8_t* __restrict__ idx_k_cache, const int32_t* __restrict__ pos,
@@ -104,7 +104,7 @@ __global__ void dsa_indexer_score_fast128_kernel(const float* __restrict__ iq, c
 }
 #endif
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if BASALT_CUDA_CC >= 80
 
 // Tensor-Core BF16 Lightning Indexer scorer for idx_dim == 128 && idx_heads <= 64 (CUDA-graph & PDL safe).
 // MXFP4 E2M1 + UE8M0 index keys are bit-exact in BF16; two tokens share each 32-key tile in XOR-swizzled shared
@@ -297,7 +297,7 @@ __global__ void __launch_bounds__(kIdxTcThreads) dsa_indexer_score_tc128_kernel(
     }
 }
 
-#endif  // __CUDA_ARCH__ >= 800
+#endif  // BASALT_CUDA_CC >= 80
 
 // Multi-block single-pass scorer across all SMs: computes score_pos(j) once into scores_buf[t * stride + j]
 // whenever older_n > top_k (zero work on fast path older_n <= top_k).

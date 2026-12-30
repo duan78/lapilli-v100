@@ -23,8 +23,9 @@ namespace {
 // kv_rot rows of the current chunk) go through shared memory 32 at a time, converted to packed FP16 as they are
 // fetched (FP8 and FP16 cache rows, F32 kv_rot rows); S = Q K^T and O += P V run on mma.m16n8k16 with the scaled
 // query and the probabilities in FP16, accumulated in FP32. The softmax is a running one, the sink its first element.
-// Needs sm_80+ (ldmatrix / mma.sync); the kernel and its launch are compiled for __CUDA_ARCH__ >= 800 (this build
-// targets sm_120+), elsewhere hca_attention() falls back to hca_attention_gqa512_kernel.
+// Needs sm_80+ (ldmatrix / mma.sync); the kernel is defined for __CUDA_ARCH__ >= 800 and its launch is compiled for
+// BASALT_CUDA_CC >= 80 (and checked at run time by mma_smem_ready); elsewhere hca_attention() falls back to
+// hca_attention_gqa512_kernel.
 
 // FP16 shared-memory row strides (avoid bank conflicts; kMmaLd * 2 % 16 == 0 keeps the uint4 staging aligned)
 constexpr int kMmaCells = 32;   // KV tile height: 32 keys per iteration

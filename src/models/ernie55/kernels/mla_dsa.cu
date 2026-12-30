@@ -156,7 +156,7 @@ void dsa_indexer_topk_merge(const float* iq, const float* iweights, const uint8_
     if (n_tokens <= 0 || !scores_buf || scores_stride <= 0) return;
     cudaStream_t st = (cudaStream_t) stream;
     if (idx_dim == 128 && idx_heads <= 64) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if BASALT_CUDA_CC >= 80
         const int n_ty = (n_tokens + kIdxTcTok - 1) / kIdxTcTok;
         const int xblocks = n_ty <= 1 ? 140 : n_ty <= 4 ? 70 : 32;
         if (fp8) {
@@ -235,7 +235,7 @@ void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, cons
                                    int qk_nope, int qk_rope, int kv_lora, int sel_width, bool fp8,
                                    uint16_t* o_lat_f16, void* stream) {
     if (n_tokens <= 0) return;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if BASALT_CUDA_CC >= 80
     if (n_tokens > 8 && kv_lora == 512 && qk_rope == 64) {
         // the dynamic shared-memory opt-in and the sm_80+ check, once per device and instantiation; a card that
         // rejects either keeps the one-block-a-head-group kernel

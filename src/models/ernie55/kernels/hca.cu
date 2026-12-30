@@ -114,7 +114,7 @@ void hca_attention(const float* q, const uint8_t* comp_cache, const uint8_t* win
     if (n_tokens <= 0) return;
     const int cap = win_cap > 0 ? win_cap : win_size;
     if (head_dim == 512) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if BASALT_CUDA_CC >= 80
         // the prefill pass: one tensor-core block per (32-head tile, token)
         if (n_tokens > 8) {
             // the dynamic shared-memory opt-in and the sm_80+ check, once per device and instantiation; a card that

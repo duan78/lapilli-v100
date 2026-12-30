@@ -500,7 +500,7 @@ static bk::mma_f16::MmaSmemCache g_split_mma_smem[2];
 }  // namespace
 
 void hca_attention_split_prepare(bool fp8) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if BASALT_CUDA_CC >= 80
     if (fp8)
         bk::mma_f16::mma_smem_ready(g_split_mma_smem[1], hca_attention_split_mma512_kernel<true>, split_mma512_smem());
     else
@@ -517,7 +517,7 @@ void hca_attention_split(const float* q, const uint8_t* comp_cache, const uint8_
     const int cap = win_cap > 0 ? win_cap : win_size;
     const int ns = attn_splits(n_tokens);
     cudaStream_t st = (cudaStream_t) stream;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if BASALT_CUDA_CC >= 80
     bool mma_usable = false;
     {
         int dev = 0;
